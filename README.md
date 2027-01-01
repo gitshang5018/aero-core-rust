@@ -24,13 +24,19 @@
 - 节点协议（vless/vmess/trojan/ss/hy2/tsubasa 等）只解析占位，
   拨号返回明确的 phase 2 错误
 
-### 阶段 2（进行中，v0.2.0 批次 1）
+### 阶段 2（进行中，v0.3.0 批次 2）
 
 - 已完成：TLS 客户端（rustls+ring，SNI/ALPN/insecure）+
   vless/trojan/shadowsocks(2022+经典 AEAD)/socks/http 出站 +
   ws（含 early data）/httpupgrade/grpc(gun-lite)/http 传输；
   真实节点验证 alice10g vless-ws、trojan-ws、ss2022、alice vless-ws
-- 待做：vmess/tuic/anytls + xhttp 传输三 mode 手写
+- 已完成：xhttp 传输三 mode（packet-up/stream-up/stream-one，auto 默认
+  packet-up，Reality 节点 generator 侧解析为 stream-one）+ 双 ALPN
+  h2/http1.1 + Referer x_padding；alice10g/alice CDN 节点 packet-up
+  h2 与 http/1.1 均验证 204/出口 HK；stream-up/stream-one 经 CF CDN
+  流式 body 被缓冲不可用（CDN 节点本就用 packet-up），直连/Reality
+  场景随批次 3 验证
+- 待做：vmess AEAD 手写 + Reality（boring fork）；tuic/anytls 阶段 3
 - TLS 双后端：普通 TLS 用 rustls+ring；uTLS 指纹/Reality 用 boring
   fork 小补丁（预置 X25519 keyshare + 改写 session_id）
 - 加密原语 RustCrypto，VMess AEAD 手写，SS2022 用 shadowsocks crate

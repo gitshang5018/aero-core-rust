@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::task::{Context as TaskCtx, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+#[derive(Clone)]
 pub struct TransportOptions {
     pub kind: Option<String>,
     pub path: String,
@@ -79,6 +80,8 @@ pub async fn wrap(
     opts: &TransportOptions,
     fallback_host: &str,
     early_data: Option<&[u8]>,
+    alpn: Option<&str>,
+    redial: Option<crate::stream::Redial>,
 ) -> Result<BoxStream, BoxErr> {
     match opts.kind.as_deref() {
         None | Some("") => Ok(stream),
@@ -92,7 +95,7 @@ pub async fn wrap(
             h2_connect(stream, &opts.effective_host(fallback_host), &opts.path, false).await
         }
         Some("xhttp") => {
-            crate::transport_xhttp::connect(stream, opts, fallback_host).await
+            crate::transport_xhttp::connect(stream, opts, fallback_host, alpn, redial).await
         }
         Some(other) => Err(format!("unsupported transport type: {other}").into()),
     }

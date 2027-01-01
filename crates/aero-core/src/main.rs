@@ -98,7 +98,7 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
     }
     let ctx = Arc::new(Context {
         router,
-        outbounds: Outbounds::new(&cfg),
+        outbounds: Arc::new(Outbounds::new(&cfg)),
     });
 
     let mut tasks = Vec::new();

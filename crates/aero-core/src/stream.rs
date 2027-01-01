@@ -9,6 +9,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
 pub type BoxStream = Pin<Box<dyn AsyncReadWrite>>;
 
+/// Factory for extra connections to the same node server (xhttp packet-up
+/// over HTTP/1.1 needs one connection per upload POST).
+pub type Redial = std::sync::Arc<
+    dyn Fn() -> Pin<Box<dyn std::future::Future<Output = Result<BoxStream, BoxErr>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub fn boxed<S: AsyncReadWrite + 'static>(s: S) -> BoxStream {
     Box::pin(s)
 }

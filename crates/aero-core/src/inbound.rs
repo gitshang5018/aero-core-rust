@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub struct Context {
     pub router: Router,
-    pub outbounds: Outbounds,
+    pub outbounds: Arc<Outbounds>,
 }
 
 pub async fn serve_mixed(
