@@ -1,0 +1,102 @@
+# aero-core-rust
+
+用 Rust 独立实现的代理内核，兼容 AeroWrt 生成的 sing-box 配置子集。
+参考对象是 sing-box-aero fork（含 XHTTP/tsubasa 原生）的**行为**，
+不复制其 Go 代码。目标：路由器上更小的二进制与内存占用。
+
+## 范围
+
+只做 AeroWrt 实际生成的配置子集，不追求 sing-box 全功能兼容。
+
+### 阶段 1（当前，v0.1.0）
+
+- 配置解析：inbounds（mixed/tproxy）、outbounds（direct/selector/urltest
+  + 节点类型占位）、dns、route、experimental.clash_api；
+  未知字段容忍，缺失必填字段报错指明位置
+- mixed 入站：SOCKS5（CONNECT + UDP ASSOCIATE）+ HTTP CONNECT/普通 HTTP 代理
+- direct 出站 TCP/UDP 转发
+- selector 切换；urltest 结构解析（自动测速选线阶段 2）
+- 路由规则最小集：domain/domain_suffix/domain_keyword/ip_cidr/port/
+  network/inbound/final；rule_set 占位不匹配（.srs 加载阶段 2）
+- Clash API 最小集：`GET /proxies`、`GET /proxies/{name}`、
+  `PUT /proxies/{name}`、`GET /proxies/{name}/delay`（https 测速地址原样使用，
+  不静默改写）、`GET /connections`（空）、`GET /version`
+- 节点协议（vless/vmess/trojan/ss/hy2/tsubasa 等）只解析占位，
+  拨号返回明确的 phase 2 错误
+
+### 阶段 2
+
+- vless/vmess/trojan/shadowsocks/tuic/anytls/socks
+  + ws/http/httpupgrade/grpc/xhttp 传输
+  （xhttp transport {type,host,path,mode} 原样透传，mode=auto 不解析；
+  三 mode 手写）
+- TLS 双后端：普通 TLS 用 rustls+ring；uTLS 指纹/Reality 用 boring
+  fork 小补丁（预置 X25519 keyshare + 改写 session_id）
+- 加密原语 RustCrypto，VMess AEAD 手写，SS2022 用 shadowsocks crate
+  （注意 aws-lc 后端冲突）；ws 用 tokio-tungstenite，
+  grpc 手写 h2 帧前缀不用 tonic
+- route.rule_set local binary .srs 读取（sing-box .srs 格式）；
+  sniff + protocol 识别不覆盖目的地址
+- DNS：hickory proto 只做编解码，FakeIP 自拼；hosts、optimistic 缓存
+- tproxy 入站完整实现（socket2+libc，UDP IP_RECVORIGDSTADDR 手写 cmsg）；
+  direct 入站
+- urltest 自动测速选线、Clash API /connections 实时连接
+- WireGuard endpoint；Tailscale/ACME 暂缓，check 明确报错不静默
+
+### 阶段 3
+
+- hysteria2：quinn + 手写 H3 认证 + Brutal congestion trait
+- tsubasa：先 trait 隔离 + sidecar，评估 Go c-archive FFI 后再原生
+  （tsubasa 许可证 PolyForm Noncommercial 1.0.0，非 OSI 开源：
+  独立 crate + feature 隔离，附 LICENSE/NOTICE，非商业使用；
+  字段 password/transport/obfs/look/sni/hello/ip 字符串透传/also[]/ports[]/via）
+- 路由器实机替换验证，与 Go 版 sing-box-aero 做内存/CPU/速度对比
+
+## 契约
+
+- CLI：`run -c` / `check -c` / `version`（含 aero-features 行）
+- SIGTERM 3 秒内清理退出
+- Clash API 实际用到的只有 `PUT /proxies/proxy` 与
+  `GET /proxies/{name}/delay`，其余为兼容保留
+- cache.db 容忍旧文件：忽略重建，不报错
+- 类型坑：http transport host 是数组、xhttp host 是单字符串；
+  port 是 int、source_port 是数组；dns query_type int/string 混排；
+  urltest interval 是 duration 字符串（如 "10m"）
+
+## 兼容决策（默认）
+
+- 兼容基线：同一份配置 Go/Rust 行为等价；Go 拒绝的配置 Rust 以
+  可比错误拒绝。错误文案不对齐，只保证 check 失败且原因明确
+- cache.db 跨核：忽略旧文件重建，不读 Go 版 bbolt
+- FakeIP：只要求分配在配置段内，不要求与 Go 版逐值一致
+  （1.14 起 FakeIP 是 DNS server 类型；independent_cache 已废弃；
+  DNS 规则含 evaluate + match_response，阶段 2 对齐）
+- 热重载：换配置靠重启进程，不做 SIGHUP 热重载
+- 最高风险项：Reality/uTLS/Vision、hy2 Brutal、grpc gun-lite、
+  VMess 线格式——阶段 2/3 逐项真节点验证
+
+## 用法
+
+```sh
+aero-core check -c config.json
+aero-core run   -c config.json
+aero-core version
+```
+
+示例配置见 `examples/config.json`。
+
+## 构建
+
+```sh
+cargo build --release
+# 路由器 aarch64 musl
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+CI（GitHub Actions）构建 linux amd64 + arm64 musl 并发布 artifact/release。
+
+## 许可证
+
+GPL-3.0-or-later。tsubasa 相关代码（阶段 3）另受 PolyForm
+Noncommercial 1.0.0 约束，隔离在独立 crate 中。
