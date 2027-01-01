@@ -257,7 +257,7 @@ struct FlowControl {
     waker: Mutex<Option<Waker>>,
 }
 
-const WRITE_CAP: usize = 256 * 1024;
+const WRITE_CAP: usize = 64 * 1024;
 
 impl AsyncRead for ConnStream {
     fn poll_read(
@@ -838,11 +838,12 @@ impl Task {
                     flow: flow.clone(),
                     write_closed: false,
                 };
-                // 1MiB windows: 64KiB caps throughput at ~100KB/s on
-                // 600ms-RTT lossy paths (router real-machine finding).
+                // NOTE: >64KiB buffers break without TCP window
+                // scaling; throughput on lossy paths is window-bound
+                // until scaling is implemented (router finding).
                 let socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
-                    tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                 );
                 let handle = self.sockets.add(socket);
                 let local_port = self.alloc_local_port();
