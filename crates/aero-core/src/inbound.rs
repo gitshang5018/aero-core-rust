@@ -233,8 +233,25 @@ async fn udp_associate(
 ) -> Result<(), BoxErr> {
     let relay = UdpSocket::bind(if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
     let local = relay.local_addr()?;
+    // BND.ADDR must be an address the client can actually send to.
+    // The relay socket is bound to the unspecified address, so report
+    // the TCP control connection's local IP instead of 0.0.0.0/:: —
+    // some SOCKS clients send to BND.ADDR verbatim and 0.0.0.0 never
+    // reaches us (silent UDP timeout, TCP unaffected).
+    let bnd_ip = if local.ip().is_unspecified() {
+        stream
+            .local_addr()
+            .map(|a| a.ip())
+            .unwrap_or_else(|_| local.ip())
+    } else {
+        local.ip()
+    };
+    eprintln!(
+        "[aero-core] socks udp associate from {peer}: relay BND {bnd_ip}:{}",
+        local.port()
+    );
     let mut reply = vec![0x05, 0x00, 0x00];
-    match local.ip() {
+    match bnd_ip {
         IpAddr::V4(ip) => {
             reply.push(0x01);
             reply.extend_from_slice(&ip.octets());
@@ -252,13 +269,28 @@ async fn udp_associate(
     let mut obuf = vec![0u8; 65535];
     let mut ctrl = [0u8; 1];
     let mut client_addr: Option<SocketAddr> = None;
+    // Hysteria2 UDP session for this associate, created on first use
+    // (recreated if routing switches to a different HY2 outbound).
+    let mut hy2_session: Option<std::sync::Arc<crate::protocol_hy2::Hy2UdpSession>> = None;
+    let mut hy2_tag: Option<String> = None;
     loop {
+        let hy2_recv = hy2_session.clone();
         tokio::select! {
             r = relay.recv_from(&mut buf) => {
                 let (n, from) = r?;
                 client_addr = Some(from);
-                if n < 4 || buf[2] != 0 { continue; }
-                let Some((host, port, hdr_len)) = parse_udp_header(&buf[..n]) else { continue };
+                if n < 4 || buf[2] != 0 {
+                    if crate::protocol_hy2::debug_enabled() {
+                        eprintln!("[aero-core] socks udp: dropping {n}B from {from} (short or FRAG!=0)");
+                    }
+                    continue;
+                }
+                let Some((host, port, hdr_len)) = parse_udp_header(&buf[..n]) else {
+                    if crate::protocol_hy2::debug_enabled() {
+                        eprintln!("[aero-core] socks udp: dropping {n}B from {from} (bad header)");
+                    }
+                    continue;
+                };
                 let data = buf[hdr_len..n].to_vec();
                 let mut dst = Destination::new(&host, port, "udp", inbound_tag);
                 dst.source_ip = Some(from.ip());
@@ -266,7 +298,19 @@ async fn udp_associate(
                 let sniffed = crate::sniff::sniff_udp(&data);
                 dst.protocol = sniffed.protocol;
                 dst.domain = sniffed.domain;
-                match ctx.router.evaluate(&dst) {
+                let action = ctx.router.evaluate(&dst);
+                if crate::protocol_hy2::debug_enabled() {
+                    eprintln!(
+                        "[aero-core] socks udp {from} -> {host}:{port} {}B route={}",
+                        data.len(),
+                        match &action {
+                            RouteAction::Reject => "reject".to_string(),
+                            RouteAction::HijackDns => "hijack-dns".to_string(),
+                            RouteAction::Outbound(t) => format!("outbound {t}"),
+                        }
+                    );
+                }
+                match action {
                     RouteAction::Reject => continue,
                     RouteAction::HijackDns => {
                         if let Some(resp) = ctx.dns.handle(&data, &ctx.router, &ctx.outbounds).await {
@@ -276,9 +320,32 @@ async fn udp_associate(
                     }
                     RouteAction::Outbound(tag) => {
                         let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
-                        let is_direct = ctx.outbounds.get(&concrete).map(|o| o.kind == "direct").unwrap_or(false);
-                        if is_direct {
+                        let kind = ctx.outbounds.get(&concrete).map(|o| o.kind.clone()).unwrap_or_default();
+                        if kind == "direct" {
                             let _ = outbound.send_to(&data, (host.as_str(), port)).await;
+                        } else if kind == "hysteria2" {
+                            if hy2_session.is_none() || hy2_tag.as_deref() != Some(concrete.as_str()) {
+                                match ctx.outbounds.dial_udp(&concrete).await {
+                                    Ok(session) => {
+                                        hy2_session = Some(session);
+                                        hy2_tag = Some(concrete.clone());
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[aero-core] udp via outbound {concrete}: {e}");
+                                        hy2_session = None;
+                                        hy2_tag = None;
+                                    }
+                                }
+                            }
+                            if let Some(session) = &hy2_session {
+                                if let Err(e) = session.send_to(&host, port, &data).await {
+                                    eprintln!("[aero-core] udp via outbound {concrete}: {e}");
+                                    // Dead connection: drop the session
+                                    // so the next packet re-dials.
+                                    hy2_session = None;
+                                    hy2_tag = None;
+                                }
+                            }
                         } else {
                             eprintln!("[aero-core] udp via outbound {concrete} not implemented, dropping");
                         }
@@ -290,6 +357,34 @@ async fn udp_associate(
                 if let Some(client) = client_addr {
                     let pkt = socks_udp_packet(&from.ip().to_string(), from.port(), &obuf[..n]);
                     let _ = relay.send_to(&pkt, client).await;
+                }
+            }
+            r = async {
+                match &hy2_recv {
+                    Some(session) => session.recv_from().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match r {
+                    Ok((host, data)) => {
+                        if let Some(client) = client_addr {
+                            if crate::protocol_hy2::debug_enabled() {
+                                eprintln!(
+                                    "[aero-core] socks udp reply {host} -> {client} {}B",
+                                    data.len()
+                                );
+                            }
+                            // Source is "host:port"; split for the SOCKS header.
+                            let (src_host, src_port) = split_host_port(&host, 0);
+                            let pkt = socks_udp_packet(&src_host, src_port, &data);
+                            let _ = relay.send_to(&pkt, client).await;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[aero-core] socks udp hy2 recv error: {e}");
+                        hy2_session = None;
+                        hy2_tag = None;
+                    }
                 }
             }
             r = stream.read(&mut ctrl) => {
@@ -796,12 +891,37 @@ async fn handle_tproxy_udp_packet(
         }
         RouteAction::Outbound(tag) => {
             let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
-            let is_direct = ctx
+            let kind = ctx
                 .outbounds
                 .get(&concrete)
-                .map(|o| o.kind == "direct")
-                .unwrap_or(false);
-            if !is_direct {
+                .map(|o| o.kind.clone())
+                .unwrap_or_default();
+            if kind == "hysteria2" {
+                // Per-packet HY2 session: fine for request/response
+                // UDP (DNS etc.); multi-packet flows get a fresh
+                // session per packet until tproxy gains a session
+                // cache.
+                match ctx.outbounds.dial_udp(&concrete).await {
+                    Ok(session) => {
+                        let host = orig_dst.ip().to_string();
+                        if session.send_to(&host, orig_dst.port(), &data).await.is_ok() {
+                            if let Ok(Ok((_src, resp))) = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                session.recv_from(),
+                            )
+                            .await
+                            {
+                                send_spoofed(orig_dst, from, &resp);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[aero-core] udp via outbound {concrete}: {e}");
+                    }
+                }
+                return;
+            }
+            if kind != "direct" {
                 eprintln!("[aero-core] udp via outbound {concrete} not implemented, dropping");
                 return;
             }

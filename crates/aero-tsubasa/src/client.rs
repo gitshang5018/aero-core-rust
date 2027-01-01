@@ -1,0 +1,2130 @@
+//! Client: config validation, the UDP session task, and TCP forwarding
+//! over a userspace stack (smoltcp) whose IP packets ride DATA frames.
+
+use crate::crypto;
+use crate::fec::FecDecoder;
+use crate::wire::{self, field_tag, DecodedPacket, Field, Frame};
+use crate::Error;
+use sha2::{Digest, Sha256};
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+/// Node fields as they appear in the sing-box config subset.
+#[derive(Debug, Clone, Default)]
+pub struct NodeConfig {
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub transport: String,
+    pub obfs: String,
+    pub look: String,
+    pub sni: String,
+    pub hello: String,
+    pub ip: String,
+    pub also: Vec<String>,
+    pub ports: Vec<u16>,
+    pub via: String,
+}
+
+/// A node config this client can actually run.
+#[derive(Debug, Clone)]
+pub struct Validated {
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub obfs: bool,
+    pub inner: Ipv4Addr,
+    pub prefix_len: u8,
+    pub gateway: Ipv4Addr,
+}
+
+fn lower(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+/// Validate a node config. Anything this client does not implement is a
+/// hard error naming the field — never a silent downgrade to a weaker
+/// wire appearance or fewer paths.
+pub fn validate(cfg: &NodeConfig) -> Result<Validated, Error> {
+    if cfg.server.trim().is_empty() {
+        return Err("tsubasa outbound: missing server".into());
+    }
+    if cfg.server_port == 0 {
+        return Err("tsubasa outbound: missing server_port".into());
+    }
+    if cfg.password.is_empty() {
+        return Err("tsubasa outbound: missing password".into());
+    }
+    match lower(&cfg.transport).as_str() {
+        "" | "udp" => {}
+        // faketcp-auto means the server listens on both transports and
+        // the client may pick; UDP is a valid pick (same obfs/auth),
+        // matching yamabiko's fallback on platforms without raw sockets.
+        "faketcp-auto" => {
+            eprintln!("[aero-tsubasa] transport faketcp-auto: using UDP path");
+        }
+        "faketcp" => {
+            return Err(format!(
+                "tsubasa outbound: transport {:?} not implemented in aero-tsubasa \
+                 (raw TCP headers, PROTOCOL.md section 9); use transport \"udp\" \
+                 or the Go sing-box-aero core for this node",
+                cfg.transport
+            )
+            .into())
+        }
+        other => {
+            return Err(format!(
+                "tsubasa outbound: bad transport {other:?}: want udp, faketcp or faketcp-auto"
+            )
+            .into())
+        }
+    }
+    let obfs = match lower(&cfg.obfs).as_str() {
+        "" | "none" => false,
+        "tls" => true,
+        other => {
+            return Err(
+                format!("tsubasa outbound: bad obfs {other:?}: want \"tls\" or \"none\"").into(),
+            )
+        }
+    };
+    if !lower(&cfg.look).is_empty() {
+        return Err(format!(
+            "tsubasa outbound: look {:?} not implemented in aero-tsubasa \
+             (QUIC/TLS look, PROTOCOL.md sections 8-9); refusing to silently \
+             downgrade this node to plain obfuscation",
+            cfg.look
+        )
+        .into());
+    }
+    if !lower(&cfg.hello).is_empty() {
+        return Err(
+            "tsubasa outbound: hello not implemented in aero-tsubasa (browser \
+             ClientHello look); refusing to silently downgrade this node"
+                .into(),
+        );
+    }
+    if !cfg.via.trim().is_empty() {
+        return Err(
+            "tsubasa outbound: via (carried session chain) not implemented in aero-tsubasa".into(),
+        );
+    }
+    if !cfg.also.is_empty() || !cfg.ports.is_empty() {
+        return Err(
+            "tsubasa outbound: also/ports (multi-path) not implemented in aero-tsubasa; \
+             refusing to silently use only the primary path"
+                .into(),
+        );
+    }
+    let (inner, prefix_len, gateway) = parse_inner(&cfg.ip, &cfg.password, &cfg.server)?;
+    Ok(Validated {
+        server: cfg.server.trim().to_string(),
+        server_port: cfg.server_port,
+        password: cfg.password.clone(),
+        obfs,
+        inner,
+        prefix_len,
+        gateway,
+    })
+}
+
+/// The `ip` field is the inner prefix (e.g. 10.9.0.0/24). With a bare
+/// network address, pick a deterministic host address in the prefix
+/// (derived from password+server, so reconnects keep the same inner
+/// address and different nodes rarely collide); with host bits set,
+/// use the address as given. The gateway is network+1.
+fn parse_inner(ip: &str, password: &str, server: &str) -> Result<(Ipv4Addr, u8, Ipv4Addr), Error> {
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return Err(
+            "tsubasa outbound: missing ip (inner prefix, e.g. \"10.9.0.0/24\"); \
+             aero-tsubasa forwards IP packets and needs an inner address"
+                .into(),
+        );
+    }
+    let (addr_s, prefix_len) = match ip.split_once('/') {
+        Some((a, p)) => (
+            a,
+            p.parse::<u8>()
+                .map_err(|_| format!("tsubasa outbound: bad ip {ip:?}"))?,
+        ),
+        None => (ip, 32),
+    };
+    if prefix_len > 32 {
+        return Err(format!("tsubasa outbound: bad ip {ip:?}").into());
+    }
+    let addr: Ipv4Addr = addr_s
+        .parse()
+        .map_err(|_| format!("tsubasa outbound: bad ip {ip:?} (IPv4 inner prefix required)"))?;
+    let addr_u = u32::from(addr);
+    let mask: u32 = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let network = addr_u & mask;
+    let broadcast = network | !mask;
+    let host_bits = addr_u & !mask;
+    let inner_u = if host_bits != 0 || prefix_len == 32 {
+        addr_u
+    } else {
+        // Hosts network+2 ..= broadcast-1 (network+1 is the gateway).
+        let lo = network + 2;
+        let hi = broadcast.saturating_sub(1);
+        if lo > hi {
+            return Err(format!(
+                "tsubasa outbound: ip {ip:?} has no room for a client address beside the gateway"
+            )
+            .into());
+        }
+        let mut h = Sha256::new();
+        h.update(b"aero-tsubasa inner address|");
+        h.update(password.as_bytes());
+        h.update(b"|");
+        h.update(server.as_bytes());
+        let digest = h.finalize();
+        let span = (hi - lo + 1) as u64;
+        let pick = u64::from_be_bytes(digest[..8].try_into().unwrap()) % span;
+        lo + pick as u32
+    };
+    let gateway_u = if network + 1 != inner_u {
+        network + 1
+    } else {
+        network + 2
+    };
+    Ok((
+        Ipv4Addr::from(inner_u),
+        prefix_len,
+        Ipv4Addr::from(gateway_u),
+    ))
+}
+
+// ------------------------------------------------------------- public API
+
+enum Cmd {
+    Dial {
+        dst: SocketAddrV4,
+        reply: oneshot::Sender<Result<ConnStream, Error>>,
+    },
+    Data {
+        id: u64,
+        bytes: Vec<u8>,
+    },
+    CloseWrite {
+        id: u64,
+    },
+    Drop {
+        id: u64,
+    },
+}
+
+/// One TCP connection through the tunnel.
+pub struct ConnStream {
+    id: u64,
+    cmd: mpsc::UnboundedSender<Cmd>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    read_buf: VecDeque<u8>,
+    flow: Arc<FlowControl>,
+    write_closed: bool,
+}
+
+struct FlowControl {
+    buffered: AtomicUsize,
+    waker: Mutex<Option<Waker>>,
+}
+
+const WRITE_CAP: usize = 256 * 1024;
+
+impl AsyncRead for ConnStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.read_buf.is_empty() {
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => self.read_buf.extend(chunk),
+                Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = self.read_buf.len().min(buf.remaining());
+        let (a, b) = self.read_buf.as_slices();
+        let first = a.len().min(n);
+        buf.put_slice(&a[..first]);
+        if n > first {
+            buf.put_slice(&b[..n - first]);
+        }
+        self.read_buf.drain(..n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for ConnStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.write_closed {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tsubasa stream write side closed",
+            )));
+        }
+        if self.flow.buffered.load(Ordering::Relaxed) > WRITE_CAP {
+            *self.flow.waker.lock().unwrap() = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let chunk = buf[..buf.len().min(64 * 1024)].to_vec();
+        let n = chunk.len();
+        self.flow.buffered.fetch_add(n, Ordering::Relaxed);
+        if self
+            .cmd
+            .send(Cmd::Data {
+                id: self.id,
+                bytes: chunk,
+            })
+            .is_err()
+        {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tsubasa client task gone",
+            )));
+        }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.write_closed {
+            self.write_closed = true;
+            let _ = self.cmd.send(Cmd::CloseWrite { id: self.id });
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for ConnStream {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(Cmd::Drop { id: self.id });
+    }
+}
+
+/// A tsubasa node client. Cheap to clone the handle via Arc at the
+/// call site; one session + one userspace stack per node.
+pub struct Client {
+    cmd: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Client {
+    /// Validate, derive the psk (Argon2id, 64 MiB — on a blocking
+    /// thread), resolve the server, and spawn the session task.
+    /// The handshake itself is lazy: it starts on the first dial.
+    pub async fn new(cfg: NodeConfig) -> Result<Client, Error> {
+        let validated = validate(&cfg)?;
+        let password = validated.password.clone();
+        let psk = tokio::task::spawn_blocking(move || crypto::derive_psk(&password))
+            .await
+            .map_err(|e| format!("tsubasa psk derivation task failed: {e}"))?;
+        Self::with_psk(validated, psk).await
+    }
+
+    async fn with_psk(validated: Validated, psk: [u8; 32]) -> Result<Client, Error> {
+        let server_addr = resolve_server(&validated.server, validated.server_port).await?;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let task = Task::new(validated, psk, server_addr, cmd_tx.clone());
+        tokio::spawn(task.run(cmd_rx));
+        Ok(Client { cmd: cmd_tx })
+    }
+
+    /// Test-only: in-memory wire instead of UDP (sandbox forbids
+    /// UDP loopback). The peer end of the channels is the mock server.
+    #[cfg(test)]
+    async fn with_psk_memory(
+        validated: Validated,
+        psk: [u8; 32],
+        server_addr: SocketAddr,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> Client {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut task = Task::new(validated, psk, server_addr, cmd_tx.clone());
+        task.memory_wire = Some((tx, rx));
+        tokio::spawn(task.run(cmd_rx));
+        Client { cmd: cmd_tx }
+    }
+
+    /// Dial a TCP connection to host:port through the tunnel.
+    /// Domain names are resolved locally (the IP-packet tunnel has no
+    /// server-side name resolution, unlike the stream layer); a
+    /// FakeIP-range result is an explicit error, not a silent send
+    /// into the tunnel.
+    pub async fn dial(&self, host: &str, port: u16) -> Result<ConnStream, Error> {
+        let dst = resolve_destination(host, port).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Dial {
+                dst,
+                reply: reply_tx,
+            })
+            .map_err(|_| "tsubasa client task gone")?;
+        match tokio::time::timeout(Duration::from_secs(25), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("tsubasa client task gone during dial".into()),
+            Err(_) => {
+                Err(format!("tsubasa dial {host}:{port} timed out (session or TCP connect)").into())
+            }
+        }
+    }
+}
+
+async fn resolve_server(server: &str, port: u16) -> Result<SocketAddr, Error> {
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((server, port))
+        .await
+        .map_err(|e| format!("tsubasa: resolve server {server}: {e}"))?
+        .collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| format!("tsubasa: resolve server {server}: no addresses").into())
+}
+
+async fn resolve_destination(host: &str, port: u16) -> Result<SocketAddrV4, Error> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => Ok(SocketAddrV4::new(v4, port)),
+            IpAddr::V6(_) => Err(format!(
+                "tsubasa dial {host}:{port}: IPv6 destinations not supported \
+                 (inner prefix is IPv4)"
+            )
+            .into()),
+        };
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("tsubasa dial: resolve {host} locally: {e}"))?
+        .collect();
+    let v4 = addrs.iter().find_map(|a| match a {
+        SocketAddr::V4(v4) => Some(*v4),
+        _ => None,
+    });
+    let dst = v4.ok_or_else(|| {
+        format!("tsubasa dial {host}:{port}: no IPv4 address (IPv6 destinations not supported)")
+    })?;
+    let o = dst.ip().octets();
+    if o[0] == 198 && (o[1] & 0xfe) == 18 {
+        return Err(format!(
+            "tsubasa dial {host}:{port}: local resolution returned FakeIP-range \
+             address {}; the tunnel needs a real address (check DNS setup)",
+            dst.ip()
+        )
+        .into());
+    }
+    Ok(dst)
+}
+
+// ------------------------------------------------------------ session task
+
+const MTU: usize = 1280;
+/// Largest UDP datagram we send (before IP/UDP headers), and the
+/// `largest` we declare for what the peer sends us.
+const MAX_WIRE: usize = 1400;
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
+const SESSION_DEAD_AFTER: Duration = Duration::from_secs(50);
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
+
+struct VirtDevice {
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+}
+
+impl Device for VirtDevice {
+    type RxToken<'a> = RxToken;
+    type TxToken<'a> = TxToken<'a>;
+    fn receive(&mut self, _t: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let packet = self.rx.pop_front()?;
+        Some((RxToken(packet), TxToken(&mut self.tx)))
+    }
+    fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
+        Some(TxToken(&mut self.tx))
+    }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = MTU;
+        caps.max_burst_size = Some(64);
+        caps
+    }
+}
+
+struct RxToken(Vec<u8>);
+impl smoltcp::phy::RxToken for RxToken {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+struct TxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+impl smoltcp::phy::TxToken for TxToken<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = vec![0u8; len];
+        let r = f(&mut buf);
+        self.0.push_back(buf);
+        r
+    }
+}
+
+struct Conn {
+    handle: SocketHandle,
+    to_app: Option<mpsc::Sender<Vec<u8>>>,
+    pending_out: Option<Vec<u8>>,
+    inbox: VecDeque<Vec<u8>>,
+    flow: Arc<FlowControl>,
+    reply: Option<oneshot::Sender<Result<ConnStream, Error>>>,
+    stream: Option<ConnStream>,
+    dst: SocketAddrV4,
+    close_write: bool,
+    dropped: bool,
+    drop_deadline: Option<Instant>,
+    connect_deadline: Instant,
+}
+
+/// The session's datagram socket. The memory variant exists only for
+/// tests (the CI sandbox forbids UDP loopback); production is UDP.
+enum WireSocket {
+    Udp(UdpSocket),
+    #[cfg(test)]
+    Memory {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+        peer: SocketAddr,
+    },
+}
+
+impl WireSocket {
+    async fn send_to(&self, datagram: &[u8], addr: SocketAddr) {
+        match self {
+            WireSocket::Udp(udp) => {
+                let _ = udp.send_to(datagram, addr).await;
+            }
+            #[cfg(test)]
+            WireSocket::Memory { tx, .. } => {
+                let _ = tx.send(datagram.to_vec());
+            }
+        }
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            WireSocket::Udp(udp) => udp.recv_from(buf).await,
+            #[cfg(test)]
+            WireSocket::Memory { rx, peer, .. } => {
+                let mut rx = rx.lock().await;
+                match rx.recv().await {
+                    Some(datagram) => {
+                        let len = datagram.len().min(buf.len());
+                        buf[..len].copy_from_slice(&datagram[..len]);
+                        Ok((len, *peer))
+                    }
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "memory transport closed",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+struct Session {
+    udp: WireSocket,
+    session_id: u32,
+    key_c2s: [u8; 32],
+    key_s2c: [u8; 32],
+    counter: u64,
+    seq: u32,
+    message: u16,
+    replay: wire::ReplayWindow,
+    fec: FecDecoder,
+    frags: HashMap<u16, FragState>,
+    seen_seqs: HashSet<u32>,
+    max_seq: Option<u32>,
+    /// (field, acked) declarations we owe the peer until `seen`.
+    declarations: Vec<(Field, bool)>,
+    /// Fields queued to ride the next packet or go standalone:
+    /// seen replies and reports.
+    pending_fields: Vec<Field>,
+    server_decls: HashMap<u8, u16>,
+    /// Peer's declared sizes: (low, high, largest); 0 = none.
+    peer_sizes: (u16, u16, u16),
+    last_send: Instant,
+    last_recv: Instant,
+    last_decl_send: Instant,
+    recv_packets: u64,
+    recv_bytes: u64,
+    highest_counter: u64,
+    highest_recv_at: Instant,
+    started: Instant,
+    /// Peer's `reports wanted` interval (5.3), if declared.
+    report_interval: Option<Duration>,
+    last_report_sent: Instant,
+    recv_since_report: bool,
+}
+
+struct FragState {
+    total: usize,
+    buf: Vec<u8>,
+    filled: Vec<bool>,
+    seq: u32,
+    expires: Instant,
+}
+
+struct Handshake {
+    udp: WireSocket,
+    init: wire::HandshakeInit,
+    attempt_deadline: Instant,
+    attempt_timeout: Duration,
+    deadline: Instant,
+}
+
+struct Task {
+    cfg: Validated,
+    psk: [u8; 32],
+    obfs_key: [u8; 32],
+    server_addr: SocketAddr,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    session: Option<Session>,
+    handshake: Option<Handshake>,
+    queued_packets: VecDeque<Vec<u8>>,
+    iface: Interface,
+    device: VirtDevice,
+    sockets: SocketSet<'static>,
+    conns: HashMap<u64, Conn>,
+    next_conn_id: u64,
+    next_local_port: u16,
+    epoch: Instant,
+    #[cfg(test)]
+    memory_wire: Option<(
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    )>,
+}
+
+impl Task {
+    fn new(
+        cfg: Validated,
+        psk: [u8; 32],
+        server_addr: SocketAddr,
+        cmd_tx: mpsc::UnboundedSender<Cmd>,
+    ) -> Task {
+        let epoch = Instant::now();
+        let mut device = VirtDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+        };
+        let mut iface = Interface::new(
+            IfaceConfig::new(HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                Ipv4Address::from(cfg.inner.octets()),
+                cfg.prefix_len,
+            )));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::from(cfg.gateway.octets()));
+        Task {
+            obfs_key: crypto::obfs_key(&psk),
+            cfg,
+            psk,
+            server_addr,
+            cmd_tx,
+            session: None,
+            handshake: None,
+            queued_packets: VecDeque::new(),
+            iface,
+            device,
+            sockets: SocketSet::new(Vec::new()),
+            conns: HashMap::new(),
+            next_conn_id: 1,
+            next_local_port: 49152,
+            epoch,
+            #[cfg(test)]
+            memory_wire: None,
+        }
+    }
+
+    fn now(&self) -> SmolInstant {
+        SmolInstant::from_millis(self.epoch.elapsed().as_millis() as i64)
+    }
+
+    async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let timeout = self.loop_timeout();
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => self.handle_cmd(cmd),
+                        None => break,
+                    }
+                }
+                received = self.recv_datagram(&mut buf) => {
+                    if let Some((len, from)) = received {
+                        let datagram = buf[..len].to_vec();
+                        self.handle_datagram(&datagram, from).await;
+                    }
+                }
+                _ = tokio::time::sleep(timeout) => {}
+            }
+            self.timers().await;
+            self.service_stack().await;
+        }
+    }
+
+    fn loop_timeout(&mut self) -> Duration {
+        let mut timeout = Duration::from_millis(250);
+        if !self.conns.is_empty() || self.handshake.is_some() {
+            timeout = Duration::from_millis(20);
+        }
+        if let Some(delay) = self.iface.poll_delay(self.now(), &self.sockets) {
+            let d = Duration::from_micros(delay.total_micros());
+            timeout = timeout.min(d.max(Duration::from_millis(1)));
+        }
+        timeout
+    }
+
+    async fn recv_datagram(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        // Only the server's address is read; anything else on the
+        // socket is ignored by the caller. The socket is not
+        // connected, so a roaming server port would still work.
+        let udp = match (&self.session, &self.handshake) {
+            (Some(s), _) => &s.udp,
+            (None, Some(h)) => &h.udp,
+            (None, None) => {
+                std::future::pending::<()>().await;
+                return None;
+            }
+        };
+        match udp.recv_from(buf).await {
+            Ok((len, from)) => Some((len, from)),
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                None
+            }
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Dial { dst, reply } => {
+                let id = self.next_conn_id;
+                self.next_conn_id += 1;
+                let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(64);
+                let flow = Arc::new(FlowControl {
+                    buffered: AtomicUsize::new(0),
+                    waker: Mutex::new(None),
+                });
+                let stream = ConnStream {
+                    id,
+                    cmd: self.cmd_tx.clone(),
+                    rx: to_app_rx,
+                    read_buf: VecDeque::new(),
+                    flow: flow.clone(),
+                    write_closed: false,
+                };
+                let socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                );
+                let handle = self.sockets.add(socket);
+                let local_port = self.next_local_port;
+                self.next_local_port = if self.next_local_port >= 65535 {
+                    49152
+                } else {
+                    self.next_local_port + 1
+                };
+                let connect_result = {
+                    let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                    socket.set_nagle_enabled(false);
+                    socket.set_ack_delay(None);
+                    let cx = self.iface.context();
+                    socket.connect(
+                        cx,
+                        IpEndpoint::new(
+                            IpAddress::Ipv4(Ipv4Address::from(dst.ip().octets())),
+                            dst.port(),
+                        ),
+                        local_port,
+                    )
+                };
+                if let Err(e) = connect_result {
+                    self.sockets.remove(handle);
+                    let _ = reply.send(Err(format!("tsubasa dial {dst}: {e}").into()));
+                    return;
+                }
+                self.conns.insert(
+                    id,
+                    Conn {
+                        handle,
+                        to_app: Some(to_app_tx),
+                        pending_out: None,
+                        inbox: VecDeque::new(),
+                        flow,
+                        reply: Some(reply),
+                        stream: Some(stream),
+                        dst,
+                        close_write: false,
+                        dropped: false,
+                        drop_deadline: None,
+                        connect_deadline: Instant::now() + Duration::from_secs(20),
+                    },
+                );
+            }
+            Cmd::Data { id, bytes } => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.inbox.push_back(bytes);
+                }
+            }
+            Cmd::CloseWrite { id } => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.close_write = true;
+                }
+            }
+            Cmd::Drop { id } => {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.dropped = true;
+                    conn.drop_deadline = Some(Instant::now() + Duration::from_secs(5));
+                    conn.to_app = None;
+                    if conn.reply.is_some() {
+                        // Dial was abandoned before establishment.
+                        conn.reply = None;
+                        conn.stream = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ timers
+
+    async fn timers(&mut self) {
+        let now = Instant::now();
+        // Handshake retry / deadline.
+        if let Some(h) = &self.handshake {
+            if now >= h.deadline {
+                self.handshake = None;
+                self.fail_pending_dials(
+                    "tsubasa session handshake timed out (server unreachable, \
+                     or password/transport mismatch)",
+                );
+            } else if now >= h.attempt_deadline {
+                self.send_handshake_init().await;
+            }
+        }
+        if let Some(s) = &self.session {
+            if now.duration_since(s.last_recv) > SESSION_DEAD_AFTER {
+                eprintln!(
+                    "[aero-tsubasa] session silent for {:?}, dropping it",
+                    SESSION_DEAD_AFTER
+                );
+                self.session = None;
+            }
+        }
+        if let Some(s) = &mut self.session {
+            let unacked = s.declarations.iter().any(|(_, acked)| !acked);
+            if unacked && now.duration_since(s.last_decl_send) > Duration::from_secs(1) {
+                s.last_decl_send = now;
+                let fields: Vec<Field> = s
+                    .declarations
+                    .iter()
+                    .filter(|(_, acked)| !acked)
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                self.send_frame(&[wire::frame_type::NONE], &fields, 0).await;
+            } else if now.duration_since(s.last_send) > KEEPALIVE_AFTER {
+                let frame = wire::encode_keepalive_frame(true);
+                self.send_frame(&frame, &[], 0).await;
+            }
+        }
+        // Periodic report if the peer declared `reports wanted`.
+        let report_due = match &self.session {
+            Some(s) => {
+                s.recv_since_report
+                    && s.report_interval
+                        .map(|i| now.duration_since(s.last_report_sent) >= i)
+                        .unwrap_or(false)
+            }
+            None => false,
+        };
+        if report_due {
+            let report = {
+                let s = self.session.as_mut().unwrap();
+                s.last_report_sent = now;
+                s.recv_since_report = false;
+                wire::report_field(
+                    0,
+                    s.highest_counter,
+                    s.recv_packets,
+                    s.recv_bytes,
+                    s.highest_recv_at.duration_since(s.started).as_micros() as u64,
+                    now.duration_since(s.highest_recv_at).as_micros() as u32,
+                )
+            };
+            self.session.as_mut().unwrap().pending_fields.push(report);
+            self.send_frame(&[wire::frame_type::NONE], &[], 0).await;
+        }
+        // Start a handshake when there is work and no session.
+        if self.session.is_none()
+            && self.handshake.is_none()
+            && (!self.queued_packets.is_empty() || self.conns.values().any(|c| c.reply.is_some()))
+        {
+            self.start_handshake().await;
+        }
+        // Connect deadlines.
+        let expired: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.reply.is_some() && now >= c.connect_deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(conn) = self.conns.get_mut(&id) {
+                if let Some(reply) = conn.reply.take() {
+                    let _ = reply.send(Err(format!(
+                        "tsubasa dial {} timed out (TCP connect through tunnel)",
+                        conn.dst
+                    )
+                    .into()));
+                }
+                conn.stream = None;
+                conn.dropped = true;
+                conn.drop_deadline = Some(now + Duration::from_secs(5));
+            }
+        }
+    }
+
+    fn fail_pending_dials(&mut self, message: &str) {
+        for conn in self.conns.values_mut() {
+            if let Some(reply) = conn.reply.take() {
+                let _ = reply.send(Err(message.into()));
+            }
+            if conn.stream.is_some() && conn.dropped {
+                conn.stream = None;
+            }
+        }
+    }
+
+    // --------------------------------------------------------- handshake
+
+    async fn start_handshake(&mut self) {
+        let bind: SocketAddr = if self.server_addr.is_ipv6() {
+            "[::]:0".parse().unwrap()
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        };
+        #[cfg(test)]
+        if let Some((tx, rx)) = self.memory_wire.take() {
+            self.handshake = Some(Handshake {
+                udp: WireSocket::Memory {
+                    tx,
+                    rx: tokio::sync::Mutex::new(rx),
+                    peer: self.server_addr,
+                },
+                init: wire::build_handshake_init(&self.psk, unix_seconds()),
+                attempt_deadline: Instant::now(),
+                attempt_timeout: Duration::from_millis(300),
+                deadline: Instant::now() + HANDSHAKE_DEADLINE,
+            });
+            self.send_handshake_init().await;
+            return;
+        }
+        let udp = match UdpSocket::bind(bind).await {
+            Ok(u) => WireSocket::Udp(u),
+            Err(e) => {
+                self.fail_pending_dials(&format!("tsubasa: bind UDP socket: {e}"));
+                return;
+            }
+        };
+        self.handshake = Some(Handshake {
+            udp,
+            init: wire::build_handshake_init(&self.psk, unix_seconds()),
+            attempt_deadline: Instant::now(),
+            attempt_timeout: Duration::from_millis(300),
+            deadline: Instant::now() + HANDSHAKE_DEADLINE,
+        });
+        self.send_handshake_init().await;
+    }
+
+    /// Each attempt is a new handshake with a new ephC (section 3.6:
+    /// a responder accepts one ephC once).
+    async fn send_handshake_init(&mut self) {
+        if let Some(h) = &mut self.handshake {
+            h.init = wire::build_handshake_init(&self.psk, unix_seconds());
+            h.attempt_deadline = Instant::now() + h.attempt_timeout;
+            h.attempt_timeout = (h.attempt_timeout * 2).min(Duration::from_secs(2));
+            let init_datagram = h.init.datagram.clone();
+            let datagram = if self.cfg.obfs {
+                crypto::obfs_wrap(&self.obfs_key, &init_datagram)
+            } else {
+                init_datagram
+            };
+            let server_addr = self.server_addr;
+            h.udp.send_to(&datagram, server_addr).await;
+        }
+    }
+
+    fn wrap(&self, datagram: &[u8]) -> Vec<u8> {
+        if self.cfg.obfs {
+            crypto::obfs_wrap(&self.obfs_key, datagram)
+        } else {
+            datagram.to_vec()
+        }
+    }
+
+    /// Candidate unwrappings of a received datagram, best first.
+    /// Authentication (AEAD) decides which, if any, is real; this
+    /// tolerates a peer whose prefix choice differs from ours.
+    fn unwrap_candidates(&self, datagram: &[u8]) -> Vec<Vec<u8>> {
+        if !self.cfg.obfs {
+            return vec![datagram.to_vec()];
+        }
+        let mut out = Vec::new();
+        if let Some(inner) = crypto::obfs_unwrap(&self.obfs_key, datagram) {
+            out.push(inner);
+        }
+        out.push(datagram.to_vec());
+        out
+    }
+
+    async fn handle_datagram(&mut self, datagram: &[u8], from: SocketAddr) {
+        if from.ip() != self.server_addr.ip() {
+            return;
+        }
+        if self.session.is_none() {
+            if let Some(h) = &self.handshake {
+                for candidate in self.unwrap_candidates(datagram) {
+                    match wire::parse_handshake_response(&self.psk, &h.init, &candidate) {
+                        Some(wire::HandshakeResponse::Accepted {
+                            session_id,
+                            version,
+                            capabilities,
+                            key_c2s,
+                            key_s2c,
+                        }) => {
+                            let h = self.handshake.take().unwrap();
+                            eprintln!(
+                                "[aero-tsubasa] session {session_id:#010x} with {} \
+                                 (protocol v{version}, peer capabilities {capabilities:#x}, inner {})",
+                                self.server_addr, self.cfg.inner
+                            );
+                            let now = Instant::now();
+                            self.session = Some(Session {
+                                udp: h.udp,
+                                session_id,
+                                key_c2s,
+                                key_s2c,
+                                counter: 0,
+                                seq: 0,
+                                message: 0,
+                                replay: wire::ReplayWindow::new(),
+                                fec: FecDecoder::new(),
+                                frags: HashMap::new(),
+                                seen_seqs: HashSet::new(),
+                                max_seq: None,
+                                declarations: self.initial_declarations(),
+                                pending_fields: Vec::new(),
+                                server_decls: HashMap::new(),
+                                peer_sizes: (0, 0, 0),
+                                last_send: now,
+                                last_recv: now,
+                                last_decl_send: now - Duration::from_secs(2),
+                                recv_packets: 0,
+                                recv_bytes: 0,
+                                highest_counter: 0,
+                                highest_recv_at: now,
+                                started: now,
+                                report_interval: None,
+                                last_report_sent: now,
+                                recv_since_report: false,
+                            });
+                            // Declarations first (inner address above
+                            // all), then whatever queued behind them.
+                            let fields: Vec<Field> = self
+                                .session
+                                .as_ref()
+                                .unwrap()
+                                .declarations
+                                .iter()
+                                .map(|(f, _)| f.clone())
+                                .collect();
+                            self.send_frame(&[wire::frame_type::NONE], &fields, 0).await;
+                            let queued: Vec<Vec<u8>> = self.queued_packets.drain(..).collect();
+                            for packet in queued {
+                                self.send_ip_packet(&packet).await;
+                            }
+                            return;
+                        }
+                        Some(wire::HandshakeResponse::Refused { lowest, highest }) => {
+                            self.handshake = None;
+                            self.fail_pending_dials(&format!(
+                                "tsubasa server speaks protocol versions {lowest}..={highest}, \
+                                 this client speaks {}",
+                                wire::PROTOCOL_VERSION
+                            ));
+                            return;
+                        }
+                        None => continue,
+                    }
+                }
+            }
+            return;
+        }
+        self.handle_data_datagram(datagram).await;
+    }
+
+    fn initial_declarations(&self) -> Vec<(Field, bool)> {
+        let mut addresses = Vec::new();
+        addresses.extend_from_slice(&self.cfg.inner.octets());
+        addresses.push(32); // one address, 32 bits (section 5.10)
+        let mut sizes = Vec::new();
+        sizes.extend_from_slice(&0u16.to_be_bytes()); // low
+        sizes.extend_from_slice(&0u16.to_be_bytes()); // high
+        sizes.extend_from_slice(&(MAX_WIRE as u16).to_be_bytes()); // largest
+        let mut repairs = Vec::new();
+        repairs.extend_from_slice(&0u16.to_be_bytes()); // repairs wanted: none
+        repairs.extend_from_slice(&0u16.to_be_bytes()); // loss
+        repairs.push(0); // flags
+        vec![
+            (
+                wire::declaration(field_tag::ADDRESSES, 1, &addresses),
+                false,
+            ),
+            (wire::declaration(field_tag::SIZES, 1, &sizes), false),
+            (wire::declaration(field_tag::REPAIRS, 1, &repairs), false),
+        ]
+    }
+
+    // -------------------------------------------------------------- data
+
+    async fn handle_data_datagram(&mut self, datagram: &[u8]) {
+        let mut decoded: Option<(u64, DecodedPacket)> = None;
+        {
+            let session = self.session.as_ref().unwrap();
+            for candidate in self.unwrap_candidates(datagram) {
+                if let Some(packet) = wire::open_data_packet(&session.key_s2c, &candidate) {
+                    if packet.session_id != session.session_id {
+                        continue;
+                    }
+                    // Phase and path must be 0: we announced no
+                    // capability that would make them anything else.
+                    if packet.counter >> 56 != 0 {
+                        continue;
+                    }
+                    if let Some(d) = wire::decode_packet_plaintext(&packet.plaintext) {
+                        decoded = Some((packet.counter, d));
+                        break;
+                    }
+                }
+            }
+        }
+        let (counter, decoded) = match decoded {
+            Some(v) => v,
+            None => return,
+        };
+        let now = Instant::now();
+        {
+            let session = self.session.as_mut().unwrap();
+            if !session.replay.accept(counter & ((1u64 << 56) - 1)) {
+                return;
+            }
+            session.last_recv = now;
+            session.recv_since_report = true;
+            session.recv_packets += 1;
+            session.recv_bytes += (datagram.len() - if self.cfg.obfs { 17 } else { 0 }) as u64;
+            if counter >= session.highest_counter {
+                session.highest_counter = counter;
+                session.highest_recv_at = now;
+            }
+        }
+        self.handle_fields(&decoded.fields, matches!(decoded.frame, Frame::None));
+        if decoded.ask_report {
+            let report = {
+                let s = self.session.as_ref().unwrap();
+                wire::report_field(
+                    0,
+                    s.highest_counter,
+                    s.recv_packets,
+                    s.recv_bytes,
+                    s.highest_recv_at.duration_since(s.started).as_micros() as u64,
+                    now.duration_since(s.highest_recv_at).as_micros() as u32,
+                )
+            };
+            self.session.as_mut().unwrap().pending_fields.push(report);
+        }
+        self.handle_frame(decoded.frame).await;
+        // Flush queued fields promptly if nothing else is going out.
+        if self
+            .session
+            .as_ref()
+            .map(|s| !s.pending_fields.is_empty())
+            .unwrap_or(false)
+        {
+            self.send_frame(&[wire::frame_type::NONE], &[], 0).await;
+        }
+    }
+
+    fn handle_fields(&mut self, fields: &[Field], frame_was_none: bool) {
+        let mut seen_replies: Vec<(u8, u16)> = Vec::new();
+        for field in fields {
+            match field.kind {
+                field_tag::SEEN => {
+                    let entries = wire::parse_seen(&field.value);
+                    if let Some(s) = &mut self.session {
+                        for (tag, version) in entries {
+                            for (decl, acked) in s.declarations.iter_mut() {
+                                if decl.kind == tag
+                                    && decl.value.len() >= 2
+                                    && u16::from_be_bytes([decl.value[0], decl.value[1]]) == version
+                                {
+                                    *acked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                tag if tag >= 0x10 && field.value.len() >= 2 => {
+                    let version = u16::from_be_bytes([field.value[0], field.value[1]]);
+                    let is_newer = {
+                        let s = self.session.as_mut().unwrap();
+                        let known = s.server_decls.get(&tag).copied();
+                        let newer = match known {
+                            None => true,
+                            Some(old) => (version.wrapping_sub(old) as i16) > 0,
+                        };
+                        if newer {
+                            s.server_decls.insert(tag, version);
+                            if tag == field_tag::REPORTS_WANTED && field.value.len() >= 6 {
+                                let micros = u32::from_be_bytes([
+                                    field.value[2],
+                                    field.value[3],
+                                    field.value[4],
+                                    field.value[5],
+                                ]);
+                                s.report_interval = if micros == 0 {
+                                    None
+                                } else {
+                                    Some(Duration::from_micros(micros as u64))
+                                };
+                            }
+                            if tag == field_tag::SIZES && field.value.len() >= 8 {
+                                s.peer_sizes = (
+                                    u16::from_be_bytes([field.value[2], field.value[3]]),
+                                    u16::from_be_bytes([field.value[4], field.value[5]]),
+                                    u16::from_be_bytes([field.value[6], field.value[7]]),
+                                );
+                            }
+                        }
+                        newer
+                    };
+                    if is_newer || frame_was_none {
+                        seen_replies.push((tag, version));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !seen_replies.is_empty() {
+            if let Some(s) = &mut self.session {
+                s.pending_fields.push(wire::seen_field(&seen_replies));
+            }
+        }
+    }
+
+    async fn handle_frame(&mut self, frame: Frame) {
+        match frame {
+            Frame::Data { seq, data } => self.deliver_ip_packet(seq, data),
+            Frame::Frag {
+                message,
+                seq,
+                offset,
+                total,
+                data,
+            } => {
+                let now = Instant::now();
+                let complete = {
+                    let s = self.session.as_mut().unwrap();
+                    s.frags.retain(|_, f| f.expires > now);
+                    let state = s.frags.entry(message).or_insert_with(|| FragState {
+                        total: total as usize,
+                        buf: vec![0u8; total as usize],
+                        filled: vec![false; total as usize],
+                        seq,
+                        expires: now + Duration::from_secs(10),
+                    });
+                    if state.total == total as usize {
+                        let start = offset as usize;
+                        let end = (start + data.len()).min(state.total);
+                        if start < end {
+                            state.buf[start..end].copy_from_slice(&data[..end - start]);
+                            for f in &mut state.filled[start..end] {
+                                *f = true;
+                            }
+                        }
+                    }
+                    if state.filled.iter().all(|f| *f) {
+                        Some((state.seq, state.buf.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((seq, packet)) = complete {
+                    self.session.as_mut().unwrap().frags.remove(&message);
+                    self.deliver_ip_packet(seq, packet);
+                }
+            }
+            Frame::Keepalive { body } => {
+                if body.first() == Some(&2) {
+                    eprintln!(
+                        "[aero-tsubasa] server ended the session, will re-handshake on demand"
+                    );
+                    self.session = None;
+                }
+            }
+            Frame::ProbeReq { round, sizes } => {
+                for (size, count) in sizes {
+                    for _ in 0..count.min(8) {
+                        self.send_probe(round, size).await;
+                    }
+                }
+            }
+            Frame::FecData {
+                generation,
+                index,
+                inner,
+            } => {
+                let recovered =
+                    self.session
+                        .as_mut()
+                        .unwrap()
+                        .fec
+                        .add_source(generation, index, inner.clone());
+                if let Some(inner_frame) = wire::decode_frame(&inner) {
+                    // Avoid recursion through Box::pin on the common path
+                    // by handling DATA/FRAG inline via a small loop.
+                    let mut stack = vec![inner_frame];
+                    for f in recovered {
+                        if let Some(rf) = wire::decode_frame(&f) {
+                            stack.push(rf);
+                        }
+                    }
+                    for f in stack {
+                        self.handle_inner_frame(f).await;
+                    }
+                }
+            }
+            Frame::FecRepair {
+                generation,
+                k,
+                e,
+                seed,
+                coded,
+            } => {
+                let recovered = self
+                    .session
+                    .as_mut()
+                    .unwrap()
+                    .fec
+                    .add_repair(generation, k, e, seed, coded);
+                for f in recovered {
+                    if let Some(rf) = wire::decode_frame(&f) {
+                        self.handle_inner_frame(rf).await;
+                    }
+                }
+            }
+            Frame::None | Frame::Probe { .. } | Frame::Unknown { .. } => {}
+        }
+    }
+
+    /// Frames recovered from FEC generations: DATA/FRAG in practice.
+    async fn handle_inner_frame(&mut self, frame: Frame) {
+        match frame {
+            Frame::Data { .. } | Frame::Frag { .. } => Box::pin(self.handle_frame(frame)).await,
+            _ => {}
+        }
+    }
+
+    fn deliver_ip_packet(&mut self, seq: u32, packet: Vec<u8>) {
+        if packet.is_empty() || packet[0] >> 4 != 4 {
+            return; // inner tunnel is IPv4
+        }
+        {
+            let s = self.session.as_mut().unwrap();
+            if !s.seen_seqs.insert(seq) {
+                return; // duplicate (e.g. source plus FEC recovery)
+            }
+            let max = s.max_seq.get_or_insert(seq);
+            if seq > *max {
+                *max = seq;
+            }
+            let floor = max.saturating_sub(8192);
+            if s.seen_seqs.len() > 16384 {
+                s.seen_seqs.retain(|n| *n >= floor);
+            }
+        }
+        if self.device.rx.len() < 1024 {
+            self.device.rx.push_back(packet);
+        }
+    }
+
+    fn overhead(&self) -> usize {
+        // Data packet 28 (section 4) + obfuscation 17 (section 7).
+        28 + if self.cfg.obfs { 17 } else { 0 }
+    }
+
+    fn max_wire(&self) -> usize {
+        match self.session.as_ref().map(|s| s.peer_sizes.2) {
+            Some(largest) if largest > 0 => (largest as usize).min(MAX_WIRE),
+            _ => MAX_WIRE,
+        }
+    }
+
+    /// Send one frame, attaching queued fields and any explicitly
+    /// given fields when they fit, padding the frame region to
+    /// `pad_frame_to` when asked (PROBE sizes, size-range avoidance).
+    async fn send_frame(&mut self, frame: &[u8], extra_fields: &[Field], pad_frame_to: usize) {
+        if self.session.is_none() {
+            return;
+        }
+        let max_wire = self.max_wire();
+        let overhead = self.overhead();
+        let mut fields: Vec<Field> = extra_fields.to_vec();
+        let lost_range = self.session.as_ref().map(|s| s.peer_sizes);
+        let in_lost = |len: usize| match lost_range {
+            Some((low, high, _)) if low > 0 && high >= low => {
+                len >= low as usize && len <= high as usize
+            }
+            _ => false,
+        };
+        {
+            let s = self.session.as_mut().unwrap();
+            // Attach pending fields if the packet stays within limits
+            // and out of the peer's lost-size range.
+            let base = frame.len().max(pad_frame_to) + overhead;
+            let pending_len: usize = s
+                .pending_fields
+                .iter()
+                .map(|f| 2 + f.value.len())
+                .sum::<usize>()
+                + if s.pending_fields.is_empty() { 0 } else { 2 };
+            let extra_len: usize = fields.iter().map(|f| 2 + f.value.len()).sum::<usize>()
+                + if fields.is_empty() { 0 } else { 2 };
+            if !s.pending_fields.is_empty()
+                && base + pending_len + extra_len <= max_wire
+                && !in_lost(base + pending_len + extra_len)
+            {
+                fields.extend(s.pending_fields.drain(..));
+            }
+        }
+        let plaintext = wire::encode_packet_plaintext(frame, pad_frame_to, &fields);
+        let datagram = {
+            let s = self.session.as_mut().unwrap();
+            let counter = s.counter;
+            s.counter += 1;
+            s.last_send = Instant::now();
+            wire::seal_data_packet(&s.key_c2s, s.session_id, counter, &plaintext)
+        };
+        let wrapped = self.wrap(&datagram);
+        if let Some(s) = &self.session {
+            s.udp.send_to(&wrapped, self.server_addr).await;
+        }
+    }
+
+    fn in_lost_range(&self, wire_len: usize) -> bool {
+        match self.session.as_ref().map(|s| s.peer_sizes) {
+            Some((low, high, _)) if low > 0 && high >= low => {
+                wire_len >= low as usize && wire_len <= high as usize
+            }
+            _ => false,
+        }
+    }
+
+    async fn send_probe(&mut self, round: u32, size: u16) {
+        // PROBE frames are padded so the UDP payload is `size` bytes.
+        let frame = wire::encode_probe_frame(round, size);
+        let overhead = self.overhead();
+        if (size as usize) < frame.len() + overhead {
+            return;
+        }
+        let pad_to = size as usize - overhead;
+        self.send_frame(&frame, &[], pad_to).await;
+    }
+
+    async fn send_ip_packet(&mut self, packet: &[u8]) {
+        if self.session.is_none() {
+            if self.queued_packets.len() < 256 {
+                self.queued_packets.push_back(packet.to_vec());
+            }
+            return;
+        }
+        let max_wire = self.max_wire();
+        let overhead = self.overhead();
+        let seq = {
+            let s = self.session.as_mut().unwrap();
+            let seq = s.seq;
+            s.seq = s.seq.wrapping_add(1);
+            seq
+        };
+        let data_frame_len = 7 + packet.len();
+        let wire_len = data_frame_len + overhead;
+        if wire_len <= max_wire && !self.in_lost_range(wire_len) {
+            let frame = wire::encode_data_frame(seq, packet);
+            self.send_frame(&frame, &[], 0).await;
+            return;
+        }
+        if wire_len <= max_wire && self.in_lost_range(wire_len) {
+            // Pad above the lost range when there is room.
+            let (low, high, _) = self.session.as_ref().unwrap().peer_sizes;
+            let target = high as usize + 1;
+            if target <= max_wire {
+                let frame = wire::encode_data_frame(seq, packet);
+                self.send_frame(&frame, &[], target - overhead).await;
+                return;
+            }
+            let _ = low;
+        }
+        // Fragment (section 5.1 FRAG).
+        let message = {
+            let s = self.session.as_mut().unwrap();
+            let m = s.message;
+            s.message = s.message.wrapping_add(1);
+            m
+        };
+        let mut offset = 0usize;
+        while offset < packet.len() {
+            let room = max_wire.saturating_sub(overhead + 13);
+            if room == 0 {
+                return;
+            }
+            let mut chunk = room.min(packet.len() - offset);
+            // Keep the datagram out of the lost-size range by
+            // shortening this fragment when padding cannot help.
+            let mut wire_len = 13 + chunk + overhead;
+            if self.in_lost_range(wire_len) {
+                let (low, high, _) = self.session.as_ref().unwrap().peer_sizes;
+                if (high as usize) + 1 <= max_wire && offset + chunk >= packet.len() {
+                    let frame = wire::encode_frag_frame(
+                        message,
+                        seq,
+                        offset as u16,
+                        packet.len() as u16,
+                        &packet[offset..offset + chunk],
+                    );
+                    self.send_frame(&frame, &[], high as usize + 1 - overhead)
+                        .await;
+                    return;
+                }
+                let shrink = wire_len - (low as usize) + 1;
+                if shrink < chunk {
+                    chunk -= shrink;
+                    wire_len = 13 + chunk + overhead;
+                }
+                let _ = wire_len;
+            }
+            let frame = wire::encode_frag_frame(
+                message,
+                seq,
+                offset as u16,
+                packet.len() as u16,
+                &packet[offset..offset + chunk],
+            );
+            self.send_frame(&frame, &[], 0).await;
+            offset += chunk;
+        }
+    }
+
+    // ------------------------------------------------------------- stack
+
+    async fn service_stack(&mut self) {
+        for _ in 0..8 {
+            let now = self.now();
+            self.iface.poll(now, &mut self.device, &mut self.sockets);
+            let outgoing: Vec<Vec<u8>> = self.device.tx.drain(..).collect();
+            let had_outgoing = !outgoing.is_empty();
+            for packet in outgoing {
+                self.send_ip_packet(&packet).await;
+            }
+            let progressed = self.service_conns();
+            if !had_outgoing && !progressed {
+                break;
+            }
+        }
+        // Reap finished connections.
+        let now = Instant::now();
+        let mut remove = Vec::new();
+        for (id, conn) in self.conns.iter() {
+            let socket = self.sockets.get::<tcp::Socket>(conn.handle);
+            let done = conn.dropped
+                && (!socket.is_active() || conn.drop_deadline.map(|d| now >= d).unwrap_or(false));
+            if done {
+                remove.push(*id);
+            }
+        }
+        for id in remove {
+            if let Some(conn) = self.conns.remove(&id) {
+                self.sockets.remove(conn.handle);
+            }
+        }
+    }
+
+    /// Move bytes between app channels and TCP sockets. Returns true
+    /// if anything moved (another stack poll is worthwhile).
+    fn service_conns(&mut self) -> bool {
+        let mut progressed = false;
+        let ids: Vec<u64> = self.conns.keys().copied().collect();
+        for id in ids {
+            let (handle, state) = {
+                let conn = match self.conns.get(&id) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                let socket = self.sockets.get::<tcp::Socket>(conn.handle);
+                (conn.handle, socket.state())
+            };
+            // Established: hand the stream to the dialer.
+            {
+                let conn = self.conns.get_mut(&id).unwrap();
+                if conn.reply.is_some()
+                    && matches!(
+                        state,
+                        tcp::State::Established
+                            | tcp::State::FinWait1
+                            | tcp::State::FinWait2
+                            | tcp::State::CloseWait
+                    )
+                {
+                    let reply = conn.reply.take().unwrap();
+                    let stream = conn.stream.take().unwrap();
+                    let _ = reply.send(Ok(stream));
+                    progressed = true;
+                } else if conn.reply.is_some()
+                    && matches!(state, tcp::State::Closed | tcp::State::TimeWait)
+                {
+                    let reply = conn.reply.take().unwrap();
+                    let _ = reply.send(Err(format!(
+                        "tsubasa dial {} refused or reset through tunnel",
+                        conn.dst
+                    )
+                    .into()));
+                    conn.stream = None;
+                    conn.dropped = true;
+                    conn.drop_deadline = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            // App -> socket.
+            loop {
+                let chunk = {
+                    let conn = self.conns.get_mut(&id).unwrap();
+                    if conn.dropped {
+                        conn.inbox.clear();
+                        None
+                    } else {
+                        conn.inbox.front().cloned()
+                    }
+                };
+                let chunk = match chunk {
+                    Some(c) => c,
+                    None => break,
+                };
+                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                if !socket.can_send() {
+                    break;
+                }
+                match socket.send_slice(&chunk) {
+                    Ok(sent) if sent > 0 => {
+                        progressed = true;
+                        let conn = self.conns.get_mut(&id).unwrap();
+                        conn.flow.buffered.fetch_sub(sent, Ordering::Relaxed);
+                        if sent == chunk.len() {
+                            conn.inbox.pop_front();
+                        } else if let Some(front) = conn.inbox.front_mut() {
+                            front.drain(..sent);
+                        }
+                        if conn.flow.buffered.load(Ordering::Relaxed) <= WRITE_CAP {
+                            if let Some(waker) = conn.flow.waker.lock().unwrap().take() {
+                                waker.wake();
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            // Half-close once the inbox has drained into the socket.
+            {
+                let conn = self.conns.get_mut(&id).unwrap();
+                if (conn.close_write || conn.dropped) && conn.inbox.is_empty() {
+                    let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                    if conn.dropped && conn.reply.is_none() && socket.is_active() {
+                        // App went away: abort rather than linger.
+                        // (Only after establishment; a pending dial
+                        // keeps its socket until the reply resolves.)
+                        if conn.stream.is_none() {
+                            socket.abort();
+                        }
+                    } else if socket.may_send() {
+                        socket.close();
+                    }
+                }
+            }
+            // Socket -> app.
+            loop {
+                let conn = self.conns.get_mut(&id).unwrap();
+                if conn.to_app.is_none() {
+                    break;
+                }
+                if let Some(pending) = conn.pending_out.take() {
+                    let tx = conn.to_app.as_ref().unwrap();
+                    match tx.try_send(pending) {
+                        Ok(()) => {
+                            progressed = true;
+                            continue;
+                        }
+                        Err(mpsc::error::TrySendError::Full(p)) => {
+                            conn.pending_out = Some(p);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            conn.to_app = None;
+                            break;
+                        }
+                    }
+                }
+                let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+                if !socket.can_recv() {
+                    break;
+                }
+                let mut buf = vec![0u8; 32 * 1024];
+                match socket.recv_slice(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        progressed = true;
+                        let conn = self.conns.get_mut(&id).unwrap();
+                        conn.pending_out = Some(buf);
+                    }
+                    Err(_) => break,
+                }
+            }
+            // EOF to the app when the peer has closed and all data
+            // has been handed over.
+            {
+                let conn = self.conns.get_mut(&id).unwrap();
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                if conn.to_app.is_some()
+                    && conn.pending_out.is_none()
+                    && !socket.may_recv()
+                    && !socket.can_recv()
+                    && state != tcp::State::SynSent
+                    && state != tcp::State::SynReceived
+                    && state != tcp::State::Listen
+                {
+                    conn.to_app = None;
+                    progressed = true;
+                }
+            }
+        }
+        progressed
+    }
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn node() -> NodeConfig {
+        NodeConfig {
+            server: "192.0.2.1".into(),
+            server_port: 15300,
+            password: "secret".into(),
+            transport: "udp".into(),
+            obfs: "tls".into(),
+            ip: "10.9.0.0/24".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validate_accepts_udp_obfs() {
+        let v = validate(&node()).unwrap();
+        assert!(v.obfs);
+        assert_eq!(v.prefix_len, 24);
+        assert_eq!(v.gateway, Ipv4Addr::new(10, 9, 0, 1));
+        assert_ne!(v.inner, v.gateway);
+        assert_eq!(&v.inner.octets()[..3], &[10, 9, 0]);
+        // Deterministic across calls.
+        assert_eq!(validate(&node()).unwrap().inner, v.inner);
+        // Explicit host address is used as given.
+        let mut n = node();
+        n.ip = "10.9.0.5/24".into();
+        assert_eq!(validate(&n).unwrap().inner, Ipv4Addr::new(10, 9, 0, 5));
+    }
+
+    #[test]
+    fn validate_rejects_unimplemented_without_downgrade() {
+        for (mutate, needle) in [
+            (
+                |n: &mut NodeConfig| n.transport = "faketcp".into(),
+                "faketcp",
+            ),
+            (|n: &mut NodeConfig| n.look = "quic".into(), "look"),
+            (|n: &mut NodeConfig| n.look = "tls".into(), "look"),
+            (|n: &mut NodeConfig| n.hello = "browser".into(), "hello"),
+            (|n: &mut NodeConfig| n.via = "chain".into(), "via"),
+            (
+                |n: &mut NodeConfig| n.also = vec!["203.0.113.1".into()],
+                "also/ports",
+            ),
+            (|n: &mut NodeConfig| n.ports = vec![8443], "also/ports"),
+            (|n: &mut NodeConfig| n.ip = String::new(), "missing ip"),
+            (|n: &mut NodeConfig| n.password = String::new(), "password"),
+            (|n: &mut NodeConfig| n.obfs = "quic".into(), "obfs"),
+        ] as [(fn(&mut NodeConfig), &str); 10]
+        {
+            let mut n = node();
+            mutate(&mut n);
+            let err = validate(&n).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err} should mention {needle}");
+        }
+    }
+
+    struct MockWire<'a> {
+        rx: &'a mut mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: &'a mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl MockWire<'_> {
+        async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            match self.rx.recv().await {
+                Some(datagram) => {
+                    let len = datagram.len().min(buf.len());
+                    buf[..len].copy_from_slice(&datagram[..len]);
+                    Ok((len, "127.0.0.1:40000".parse().unwrap()))
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "mock wire closed",
+                )),
+            }
+        }
+        async fn send_to(&self, datagram: &[u8], _addr: SocketAddr) -> std::io::Result<usize> {
+            self.tx
+                .send(datagram.to_vec())
+                .map(|_| datagram.len())
+                .map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "mock wire closed")
+                })
+        }
+    }
+
+    /// A responder + gateway written from PROTOCOL.md sections 3-5 and
+    /// 7, with a smoltcp TCP echo server at 203.0.113.7:80 behind it.
+    /// This is the strongest local check available without a real
+    /// server: the client must handshake under obfuscation, declare
+    /// its inner address, and move TCP bytes as IP packets in DATA
+    /// frames both ways.
+    /// Returns (server address to configure, client constructor
+    /// channels): datagrams the client sends arrive on the first
+    /// receiver; datagrams for the client go into the second sender.
+    fn mock_gateway(
+        psk: [u8; 32],
+    ) -> (
+        SocketAddr,
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
+        let addr: SocketAddr = "127.0.0.1:15300".parse().unwrap();
+        let (client_tx, mut server_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (server_tx, client_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let mut udp = MockWire {
+                rx: &mut server_rx,
+                tx: &server_tx,
+            };
+            let obfs_key = crypto::obfs_key(&psk);
+            let mut buf = vec![0u8; 65535];
+            // --- handshake (sections 3.1/3.2), obfuscated (section 7)
+            let (len, client_addr) = udp.recv_from(&mut buf).await.unwrap();
+            let init = crypto::obfs_unwrap(&obfs_key, &buf[..len]).unwrap();
+            assert_eq!(&init[..4], &[0, 0, 0, 0], "handshake-init marker");
+            assert!((128..=280).contains(&init.len()));
+            let eph_c: [u8; 32] = init[4..36].try_into().unwrap();
+            let mut info = b"tsubasa-handshake-v1|".to_vec();
+            info.extend_from_slice(&eph_c);
+            let key = crypto::expand32(&psk, &info);
+            let nonce: [u8; 12] = init[36..48].try_into().unwrap();
+            let pt = crypto::aead_open(&key, &nonce, &init[48..], &eph_c).unwrap();
+            let ts = u64::from_be_bytes(pt[..8].try_into().unwrap());
+            assert!(ts.abs_diff(unix_seconds()) <= 120);
+            let fields = wire::parse_fields(&pt[8..]);
+            assert_eq!(fields[0].value, vec![2, 2], "versions field");
+
+            let secret = x25519_dalek::StaticSecret::from(crypto::random_bytes::<32>());
+            let eph_s = *x25519_dalek::PublicKey::from(&secret).as_bytes();
+            let session_id = 0x00c0ffeeu32;
+            let mut resp_fields = Vec::new();
+            wire::encode_fields(
+                &[
+                    wire::Field {
+                        kind: 1,
+                        value: vec![2],
+                    },
+                    // Announce streams+PQ+short headers: the client
+                    // announced none, so none may be used on it.
+                    wire::Field {
+                        kind: 2,
+                        value: ((1u64 << 0) | (1 << 3) | (1 << 15) | (1 << 17))
+                            .to_le_bytes()
+                            .to_vec(),
+                    },
+                ],
+                &mut resp_fields,
+            );
+            let mut resp_pt = Vec::new();
+            resp_pt.extend_from_slice(&unix_seconds().to_be_bytes());
+            resp_pt.extend_from_slice(&session_id.to_be_bytes());
+            resp_pt.extend_from_slice(&resp_fields);
+            resp_pt.resize(100, 0);
+            let mut info = b"tsubasa-handshake-v1|".to_vec();
+            info.extend_from_slice(&eph_c);
+            info.extend_from_slice(&eph_s);
+            let key = crypto::expand32(&psk, &info);
+            let nonce = crypto::random_bytes::<12>();
+            let sealed = crypto::aead_seal(&key, &nonce, &resp_pt, &eph_s);
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&eph_s);
+            resp.extend_from_slice(&nonce);
+            resp.extend_from_slice(&sealed);
+            udp.send_to(&crypto::obfs_wrap(&obfs_key, &resp), client_addr)
+                .await
+                .unwrap();
+
+            // Session keys (section 3.5).
+            let dh = secret.diffie_hellman(&x25519_dalek::PublicKey::from(eph_c));
+            let prk = crypto::hkdf_extract(&psk, dh.as_bytes());
+            let mut transcript = Vec::new();
+            transcript.extend_from_slice(&eph_c);
+            transcript.extend_from_slice(&eph_s);
+            transcript.push(2);
+            let mut i1 = b"tsubasa key c2s v0|".to_vec();
+            i1.extend_from_slice(&transcript);
+            let mut i2 = b"tsubasa key s2c v0|".to_vec();
+            i2.extend_from_slice(&transcript);
+            let key_c2s = crypto::expand32(&prk, &i1);
+            let key_s2c = crypto::expand32(&prk, &i2);
+
+            // --- gateway stack: echo server at 203.0.113.7:80
+            let epoch = Instant::now();
+            let mut device = VirtDevice {
+                rx: VecDeque::new(),
+                tx: VecDeque::new(),
+            };
+            let mut iface = Interface::new(
+                IfaceConfig::new(HardwareAddress::Ip),
+                &mut device,
+                SmolInstant::from_millis(0),
+            );
+            iface.update_ip_addrs(|addrs| {
+                let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                    Ipv4Address::new(203, 0, 113, 7),
+                    24,
+                )));
+            });
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Address::new(203, 0, 113, 1));
+            let mut sockets = SocketSet::new(Vec::new());
+            let mut echo = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+            );
+            echo.listen(80).unwrap();
+            let echo_handle = sockets.add(echo);
+
+            let mut counter = 0u64;
+            let mut seq = 0u32;
+            let mut declared_inner = false;
+            loop {
+                tokio::select! {
+                    received = udp.recv_from(&mut buf) => {
+                        let (len, from) = received.unwrap();
+                        assert_eq!(from, client_addr);
+                        let inner = crypto::obfs_unwrap(&obfs_key, &buf[..len]).unwrap();
+                        let packet = wire::open_data_packet(&key_c2s, &inner)
+                            .expect("client data packet must authenticate");
+                        assert_eq!(packet.session_id, session_id);
+                        let decoded = wire::decode_packet_plaintext(&packet.plaintext).unwrap();
+                        let mut seen = Vec::new();
+                        for f in &decoded.fields {
+                            if f.kind >= 0x10 && f.value.len() >= 2 {
+                                seen.push((f.kind, u16::from_be_bytes([f.value[0], f.value[1]])));
+                                if f.kind == field_tag::ADDRESSES {
+                                    assert_eq!(f.value.len(), 2 + 5);
+                                    assert_eq!(&f.value[2..5], &[10, 9, 0]);
+                                    assert_eq!(f.value[6], 32);
+                                    declared_inner = true;
+                                }
+                            }
+                        }
+                        if !seen.is_empty() {
+                            let pt = wire::encode_packet_plaintext(
+                                &[wire::frame_type::NONE],
+                                0,
+                                &[wire::seen_field(&seen)],
+                            );
+                            let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
+                            counter += 1;
+                            udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr).await.unwrap();
+                        }
+                        if decoded.ask_report {
+                            let pt = wire::encode_packet_plaintext(
+                                &[wire::frame_type::NONE],
+                                0,
+                                &[wire::report_field(0, packet.counter, 1, 100, 0, 0)],
+                            );
+                            let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
+                            counter += 1;
+                            udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr).await.unwrap();
+                        }
+                        if let Frame::Data { data, .. } = decoded.frame {
+                            assert!(declared_inner, "IP packet before inner-address declaration");
+                            device.rx.push_back(data);
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+                let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
+                iface.poll(now, &mut device, &mut sockets);
+                {
+                    let socket = sockets.get_mut::<tcp::Socket>(echo_handle);
+                    if socket.can_recv() && socket.can_send() {
+                        let mut data = vec![0u8; 32 * 1024];
+                        if let Ok(n) = socket.recv_slice(&mut data) {
+                            if n > 0 {
+                                let _ = socket.send_slice(&data[..n]);
+                            }
+                        }
+                    }
+                    if !socket.may_recv() && !socket.can_recv() && socket.may_send() {
+                        socket.close();
+                    }
+                }
+                iface.poll(now, &mut device, &mut sockets);
+                for packet in device.tx.drain(..) {
+                    let frame = wire::encode_data_frame(seq, &packet);
+                    seq += 1;
+                    let pt = wire::encode_packet_plaintext(&frame, 0, &[]);
+                    let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
+                    counter += 1;
+                    udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        (addr, client_tx, client_rx)
+    }
+
+    #[tokio::test]
+    async fn tcp_echo_through_mock_gateway() {
+        let psk = [42u8; 32];
+        let (server, tx, rx) = mock_gateway(psk);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        let validated = validate(&cfg).unwrap();
+        let client = Client::with_psk_memory(validated, psk, server, tx, rx).await;
+
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(10), client.dial("203.0.113.7", 80))
+                .await
+                .expect("dial must not hang")
+                .expect("dial through mock gateway");
+
+        stream.write_all(b"hello tsubasa").await.unwrap();
+        let mut got = [0u8; 13];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+            .await
+            .expect("echo must not hang")
+            .unwrap();
+        assert_eq!(&got, b"hello tsubasa");
+
+        // Larger transfer: segmentation, windows, reassembly.
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let payload2 = payload.clone();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&payload2).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut received = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(20), rd.read_exact(&mut received))
+            .await
+            .expect("bulk echo must not hang")
+            .unwrap();
+        assert_eq!(received, payload);
+        writer.await.unwrap();
+        // Peer closes after our FIN: clean EOF.
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), rd.read_to_end(&mut tail))
+            .await
+            .expect("EOF must arrive")
+            .unwrap();
+        assert!(tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_wrong_password_times_out_cleanly() {
+        let (server, tx, rx) = mock_gateway([1u8; 32]);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        let validated = validate(&cfg).unwrap();
+        // Wrong psk: the mock's response will not authenticate; the
+        // dial must fail with a handshake error, not hang or panic.
+        // (Shorten by racing against a generous bound: the client
+        // deadline is 15s, so just check it eventually errors.)
+        let client = Client::with_psk_memory(validated, [2u8; 32], server, tx, rx).await;
+        let result = tokio::time::timeout(Duration::from_secs(20), client.dial("203.0.113.7", 80))
+            .await
+            .expect("dial must resolve");
+        assert!(result.is_err());
+    }
+}

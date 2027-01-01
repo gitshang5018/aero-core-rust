@@ -90,12 +90,11 @@ impl Outbound {
     pub fn tag(&self) -> &str {
         self.tag.as_deref().unwrap_or(&self.kind)
     }
-    /// Node protocol types parsed as placeholders in phase 1.
+    /// Node protocol types parsed as placeholders (not yet implemented).
+    /// hysteria2 landed in phase 3 batch 1, tsubasa in batch 2
+    /// (aero-tsubasa crate).
     pub fn is_placeholder_node(&self) -> bool {
-        matches!(
-            self.kind.as_str(),
-            "hysteria2" | "tuic" | "anytls" | "wireguard" | "tsubasa"
-        )
+        matches!(self.kind.as_str(), "tuic" | "anytls" | "wireguard")
     }
 }
 
@@ -353,12 +352,16 @@ mod tests {
             r#"{"outbounds":[{"type":"vless","tag":"n1","server":"example.com","server_port":443,
                "uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","mode":"auto"}},
                {"type":"tsubasa","tag":"HK2","server":"192.0.2.1","server_port":15300},
+               {"type":"hysteria2","tag":"hy2","server":"192.0.2.2","server_port":443,"password":"pw"},
+               {"type":"tuic","tag":"tuic1","server":"192.0.2.3","server_port":443},
                {"type":"selector","tag":"proxy","outbounds":["n1","HK2"],"default":"HK2"}],
                "route":{"final":"proxy"}}"#,
         )
         .unwrap();
         assert!(!c.outbound("n1").unwrap().is_placeholder_node());
-        assert!(c.outbound("HK2").unwrap().is_placeholder_node());
+        assert!(!c.outbound("HK2").unwrap().is_placeholder_node());
+        assert!(!c.outbound("hy2").unwrap().is_placeholder_node());
+        assert!(c.outbound("tuic1").unwrap().is_placeholder_node());
         assert_eq!(c.outbound("proxy").unwrap().default.as_deref(), Some("HK2"));
     }
 }

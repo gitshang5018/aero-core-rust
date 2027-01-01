@@ -1,0 +1,12 @@
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+
+aero-tsubasa is an independent Rust implementation of a subset of the
+tsubasa wire protocol version 2, written from the protocol specification
+(PROTOCOL.md) published by the tsubasa project. It contains no code copied
+from the reference Go implementation.
+
+The tsubasa protocol and this crate are licensed under the PolyForm
+Noncommercial License 1.0.0 (see LICENSE in this directory): use is limited
+to noncommercial purposes. This crate is kept separate from the rest of
+aero-core-rust (which is GPL-3.0-or-later) and can be excluded from a build
+with `--no-default-features` on the aero-core crate.

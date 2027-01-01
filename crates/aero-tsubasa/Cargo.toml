@@ -1,0 +1,23 @@
+[package]
+name = "aero-tsubasa"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+description = "Independent Rust client for the tsubasa wire protocol v2 (UDP + obfuscation subset), implemented from PROTOCOL.md"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+aes = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }

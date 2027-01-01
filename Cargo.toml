@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/aero-core"]
+members = ["crates/aero-core", "crates/aero-tsubasa"]
 
 [profile.release]
 opt-level = "s"

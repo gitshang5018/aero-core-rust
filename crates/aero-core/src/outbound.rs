@@ -1,5 +1,6 @@
-//! Outbound dispatch. Phase 1: direct works, selector/urltest resolve to
-//! a member, node protocols are placeholders with a clear error.
+//! Outbound dispatch: direct, selector/urltest resolution, node
+//! protocols (vless/vmess/trojan/shadowsocks/socks/http, hysteria2,
+//! tsubasa); tuic/anytls/wireguard are placeholders with a clear error.
 use crate::config::{BoxErr, Config, Outbound};
 use crate::stream::{boxed, BoxStream};
 use crate::tls::TlsOptions;
@@ -15,6 +16,12 @@ pub struct Outbounds {
     selected: Mutex<HashMap<String, String>>,
     /// last measured delay per tag (ms), -1 unknown
     delays: Mutex<HashMap<String, i64>>,
+    /// Lazily created hysteria2 clients by tag (phase 3 batch 1);
+    /// each caches one multiplexed QUIC connection.
+    hy2_clients: Mutex<HashMap<String, Arc<crate::protocol_hy2::Hy2Client>>>,
+    /// Lazily created tsubasa node clients by tag (phase 3 batch 2).
+    #[cfg(feature = "tsubasa")]
+    tsubasa_clients: tokio::sync::Mutex<HashMap<String, Arc<aero_tsubasa::Client>>>,
 }
 
 impl Outbounds {
@@ -39,6 +46,9 @@ impl Outbounds {
             order,
             selected: Mutex::new(selected),
             delays: Mutex::new(HashMap::new()),
+            hy2_clients: Mutex::new(HashMap::new()),
+            #[cfg(feature = "tsubasa")]
+            tsubasa_clients: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -124,6 +134,8 @@ impl Outbounds {
                 "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" => {
                     this.dial_node(&o, &host, port).await
                 }
+                "hysteria2" => this.hy2_client(&o)?.dial_tcp(&host, port).await,
+                "tsubasa" => this.dial_tsubasa(&o, &host, port).await,
                 k if o.is_placeholder_node() => Err(format!(
                     "outbound {concrete} ({k}) not implemented yet (phase 2/3)"
                 )
@@ -131,6 +143,86 @@ impl Outbounds {
                 k => Err(format!("unsupported outbound type {k} ({concrete})").into()),
             }
         })
+    }
+
+    fn hy2_client(
+        &self,
+        o: &Outbound,
+    ) -> Result<Arc<crate::protocol_hy2::Hy2Client>, BoxErr> {
+        let mut clients = self.hy2_clients.lock().unwrap();
+        match clients.get(o.tag()) {
+            Some(c) => Ok(c.clone()),
+            None => {
+                let client = crate::protocol_hy2::Hy2Client::new(o)?;
+                clients.insert(o.tag().to_string(), client.clone());
+                Ok(client)
+            }
+        }
+    }
+
+    /// Open a UDP session through an outbound. Only hysteria2 is
+    /// supported here (phase 3 batch 1); direct UDP is handled by
+    /// the inbound's own socket, other node types return a clear
+    /// error. The returned session is one HY2 UDP session (unique
+    /// session ID); `send_to(host, port, data)` /
+    /// `recv_from() -> (source "host:port", payload)`.
+    pub async fn dial_udp(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<Arc<crate::protocol_hy2::Hy2UdpSession>, BoxErr> {
+        if tag == "block" {
+            return Err("blocked by route rule".into());
+        }
+        let concrete = self.resolve(tag)?;
+        let o = self.map.get(&concrete).unwrap().clone();
+        match o.kind.as_str() {
+            "hysteria2" => self.hy2_client(&o)?.dial_udp().await,
+            k => Err(format!(
+                "udp via outbound {concrete} ({k}) not implemented yet"
+            )
+            .into()),
+        }
+    }
+
+    /// Tsubasa node (phase 3 batch 2): UDP + obfuscation subset via the
+    /// aero-tsubasa crate; unsupported node options (faketcp, look,
+    /// via, also/ports) fail loudly there, never silently downgrade.
+    #[cfg(feature = "tsubasa")]
+    async fn dial_tsubasa(
+        self: &Arc<Self>,
+        o: &Outbound,
+        host: &str,
+        port: u16,
+    ) -> Result<BoxStream, BoxErr> {
+        let client = {
+            let mut clients = self.tsubasa_clients.lock().await;
+            match clients.get(o.tag()) {
+                Some(c) => c.clone(),
+                None => {
+                    let cfg = tsubasa_node_config(o)?;
+                    let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
+                    clients.insert(o.tag().to_string(), client.clone());
+                    client
+                }
+            }
+        };
+        let stream = client.dial(host, port).await?;
+        Ok(boxed(stream))
+    }
+
+    #[cfg(not(feature = "tsubasa"))]
+    async fn dial_tsubasa(
+        self: &Arc<Self>,
+        o: &Outbound,
+        _host: &str,
+        _port: u16,
+    ) -> Result<BoxStream, BoxErr> {
+        Err(format!(
+            "outbound {} (tsubasa): built without the tsubasa feature; \
+             rebuild with default features or use sing-box-aero for this node",
+            o.tag()
+        )
+        .into())
     }
 
     async fn dial_server_stream(
@@ -213,6 +305,99 @@ impl Outbounds {
         .await?;
         crate::protocol::handshake(stream, o, host, port, header_sent, direct_flag).await
     }
+}
+
+/// Extract tsubasa node fields from an outbound's extra map.
+/// String fields pass through; also[]/ports[] keep their shapes so the
+/// crate can reject them explicitly instead of dropping them.
+#[cfg(feature = "tsubasa")]
+pub fn tsubasa_node_config(o: &Outbound) -> Result<aero_tsubasa::NodeConfig, BoxErr> {
+    if o.extra.contains_key("detour") {
+        return Err(format!(
+            "tsubasa outbound {} does not support detour: the wire is dialed directly",
+            o.tag()
+        )
+        .into());
+    }
+    let s = |key: &str| -> String {
+        o.extra
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let also = o
+        .extra
+        .get("also")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ports = o
+        .extra
+        .get("ports")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(aero_tsubasa::NodeConfig {
+        server: o.server.clone().unwrap_or_default(),
+        server_port: o.server_port.unwrap_or(0),
+        password: s("password"),
+        transport: s("transport"),
+        obfs: s("obfs"),
+        look: s("look"),
+        sni: s("sni"),
+        hello: s("hello"),
+        ip: s("ip"),
+        also,
+        ports,
+        via: s("via"),
+    })
+}
+
+/// Validate every hysteria2 outbound in the config (check + run), so
+/// a bad node (missing password, gecko obfs, detour, bad pin/ports)
+/// fails at startup instead of first dial.
+pub fn validate_hy2_outbounds(cfg: &Config) -> Result<(), BoxErr> {
+    for o in &cfg.outbounds {
+        if o.kind == "hysteria2" {
+            crate::protocol_hy2::Hy2Config::from_outbound(o)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate every tsubasa outbound in the config (check + run), so an
+/// unsupported node fails at startup instead of first dial.
+pub fn validate_tsubasa_outbounds(cfg: &Config) -> Result<(), BoxErr> {
+    for o in &cfg.outbounds {
+        if o.kind != "tsubasa" {
+            continue;
+        }
+        #[cfg(feature = "tsubasa")]
+        {
+            let node = tsubasa_node_config(o)?;
+            aero_tsubasa::validate(&node)
+                .map_err(|e| format!("outbound {}: {e}", o.tag()))?;
+        }
+        #[cfg(not(feature = "tsubasa"))]
+        {
+            return Err(format!(
+                "outbound {} (tsubasa): built without the tsubasa feature; \
+                 rebuild with default features or use sing-box-aero for this node",
+                o.tag()
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

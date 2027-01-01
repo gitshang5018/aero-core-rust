@@ -1,6 +1,6 @@
 [package]
 name = "aero-core"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Rust proxy core compatible with the AeroWrt-generated sing-box config subset"
@@ -37,3 +37,18 @@ ml-kem = "0.2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 kem = "0.3.0-pre.0"
 regex-lite = "0.1"
+# Hysteria2 (phase 3 batch 1): QUIC via quinn on the existing rustls 0.23
+# ring backend; blake2 for the Salamander obfs keystream derivation.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Direct dep only to name quinn-proto types (congestion::Controller,
+# RttEstimator) that quinn does not re-export; same ring backend.
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+blake2 = "0.10"
+# Tsubasa (phase 3 batch 2): independent crate under PolyForm
+# Noncommercial 1.0.0 (see crates/aero-tsubasa/NOTICE); feature-isolated
+# so a build can exclude it with --no-default-features.
+aero-tsubasa = { path = "../aero-tsubasa", optional = true }
+
+[features]
+default = ["tsubasa"]
+tsubasa = ["dep:aero-tsubasa"]

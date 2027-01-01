@@ -3,6 +3,7 @@ mod dns;
 mod sniff;
 mod protocol;
 mod protocol_vmess;
+mod protocol_hy2;
 mod stream;
 mod tls;
 mod tls_reality;
@@ -44,7 +45,14 @@ async fn run() -> Result<(), BoxErr> {
     match cmd {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
-            println!("aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy");
+            println!(
+                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy,hysteria2{}",
+                if cfg!(feature = "tsubasa") {
+                    ",tsubasa-udp-obfs"
+                } else {
+                    ""
+                }
+            );
             Ok(())
         }
         "check" | "run" => {
@@ -65,6 +73,10 @@ async fn run() -> Result<(), BoxErr> {
             if cfg.certificate.is_some() {
                 return Err("unsupported: certificate/ACME is deferred, remove it or use sing-box-aero".into());
             }
+            // Tsubasa nodes with options this build does not implement
+            // (faketcp, look, via, also/ports) fail here, not at dial.
+            outbound::validate_hy2_outbounds(&cfg)?;
+            outbound::validate_tsubasa_outbounds(&cfg)?;
             if cmd == "check" {
                 let router = Router::new(&cfg)?;
                 let _dns = dns::DnsEngine::new(&cfg)?;
@@ -92,7 +104,7 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
         .collect();
     if !placeholders.is_empty() {
         eprintln!(
-            "[aero-core] warning: {} node outbound(s) are phase-2 placeholders: {}",
+            "[aero-core] warning: {} node outbound(s) are not implemented yet: {}",
             placeholders.len(),
             placeholders.join(", ")
         );

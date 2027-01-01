@@ -52,11 +52,27 @@
 
 ### 阶段 3
 
-- hysteria2：quinn + 手写 H3 认证 + Brutal congestion trait
-- tsubasa：先 trait 隔离 + sidecar，评估 Go c-archive FFI 后再原生
-  （tsubasa 许可证 PolyForm Noncommercial 1.0.0，非 OSI 开源：
-  独立 crate + feature 隔离，附 LICENSE/NOTICE，非商业使用；
-  字段 password/transport/obfs/look/sni/hello/ip 字符串透传/also[]/ports[]/via）
+- hysteria2（阶段 3 批次 1 已落地，v0.7.0）：quinn（rustls ring）
+  + 手写 H3/QPACK 认证（233 + Hysteria-UDP/CC-RX/Padding）+
+  TCPRequest 流 + UDPMessage datagram（含分片/重组、session 映射）
+  + Salamander obfs + 端口跳跃（socket 层换端口、CID 不变）+
+  Brutal 固定速率 congestion（up_mbps 驱动、server CC-RX 封顶、
+  auto 回落 BBR；0 走 BBR）+ 证书 pin（pin_sha256 证书指纹 /
+  tls.certificate_public_key_sha256 SPKI 指纹，insecure 时仍强制）。
+  单 outbound 缓存一条 QUIC 连接多路复用、断开重连；UDP 出站
+  接口 `Outbounds::dial_udp`，socks UDP ASSOCIATE 与 tproxy UDP
+  已接（tproxy 为逐包 session）。未做：gecko obfs、detour、
+  ECH/uTLS 指纹。真实节点未验（本地沙箱禁 UDP，mock server
+  集成测试标 ignore，`cargo test -- --ignored mock_server`）
+- tsubasa（阶段 3 批次 2 已落地最小可用）：独立 crate
+  `crates/aero-tsubasa` + feature `tsubasa`（默认开，
+  `--no-default-features` 可排除），附 LICENSE/NOTICE
+  （PolyForm Noncommercial 1.0.0，非商业使用）。依据 PROTOCOL.md
+  独立实现 UDP + obfs=tls 子集：握手/数据包/DATA·FRAG 帧/FEC 接收
+  解码，TCP 经 smoltcp 用户态栈走 IP 包隧道（stream 层未在
+  PROTOCOL.md 规格化）。faketcp/look/hello/via/also/ports 节点
+  check 直接报错、不静默降级，继续用 Go 版。细节与限制见
+  `crates/aero-tsubasa/README.md`；真实服务端未验
 - 路由器实机替换验证，与 Go 版 sing-box-aero 做内存/CPU/速度对比
 
 ## 契约
