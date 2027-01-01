@@ -94,7 +94,7 @@ impl Outbound {
     pub fn is_placeholder_node(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "vmess" | "hysteria2" | "tuic" | "anytls" | "wireguard" | "tsubasa"
+            "hysteria2" | "tuic" | "anytls" | "wireguard" | "tsubasa"
         )
     }
 }
