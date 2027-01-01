@@ -1,7 +1,11 @@
-//! Error-correction generations of PROTOCOL.md section 5.5, receive
-//! side only. This client declares `repairs = 0`, but a peer may still
-//! wrap application frames in FECDATA and add FECREPAIRs; decoding them
-//! keeps the session usable either way. Nothing here sends repairs.
+//! Error-correction generations of PROTOCOL.md section 5.5, both
+//! directions. Receive: decode FECDATA/FECREPAIR generations a peer
+//! sends. Send: group outgoing DATA/FRAG frames into generations and
+//! add as many repairs as the peer declared it wants (section 5.5:
+//! the receiver declares `repairs` per generation); sources go out
+//! immediately inside FECDATA, repairs when the generation closes
+//! (full, or flushed by the caller's timer). Recent generations are
+//! kept so NACKs can be answered with fresh-seed repairs.
 
 use std::collections::HashMap;
 
@@ -243,6 +247,158 @@ impl FecDecoder {
     }
 }
 
+
+/// One coded repair ready to wrap in a FECREPAIR frame.
+pub struct Repair {
+    pub generation: u32,
+    pub k: u16,
+    pub e: u16,
+    pub seed: u32,
+    pub coded: Vec<u8>,
+}
+
+fn symbol(frame: &[u8], e: usize) -> Vec<u8> {
+    let mut s = vec![0u8; e];
+    if e >= 2 {
+        s[..2].copy_from_slice(&(frame.len() as u16).to_be_bytes());
+        let n = frame.len().min(e - 2);
+        s[2..2 + n].copy_from_slice(&frame[..n]);
+    }
+    s
+}
+
+fn make_repair(generation: u32, sources: &[Vec<u8>], seed: u32) -> Repair {
+    let e = sources.iter().map(|f| f.len()).max().unwrap_or(0) + 2;
+    let coeffs = coefficients(seed, sources.len());
+    let mut coded = vec![0u8; e];
+    for (frame, c) in sources.iter().zip(&coeffs) {
+        let sym = symbol(frame, e);
+        for i in 0..e {
+            coded[i] ^= gf_mul(*c, sym[i]);
+        }
+    }
+    Repair {
+        generation,
+        k: sources.len() as u16,
+        e: e as u16,
+        seed,
+        coded,
+    }
+}
+
+/// Send-side generation builder. `repairs_wanted` is the peer's
+/// declared repairs per generation; 0 disables FEC wrapping entirely
+/// (caller sends plain frames).
+pub struct FecEncoder {
+    generation: u32,
+    sources: Vec<Vec<u8>>,
+    /// Closed generations kept for NACK answers: (id, sources, seeds used, last try answered)
+    recent: Vec<(u32, Vec<Vec<u8>>, Vec<u32>, u8)>,
+    seed_counter: u32,
+}
+
+pub const GENERATION_K: usize = 16;
+const MAX_RECENT: usize = 32;
+
+impl Default for FecEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FecEncoder {
+    pub fn new() -> Self {
+        FecEncoder {
+            generation: 0,
+            sources: Vec::new(),
+            recent: Vec::new(),
+            seed_counter: 1,
+        }
+    }
+
+    fn next_seed(&mut self) -> u32 {
+        // Spread seeds; exact values are ours to choose, they only
+        // have to be unused within the generation.
+        self.seed_counter = self.seed_counter.wrapping_add(0x9e3779b9);
+        self.seed_counter
+    }
+
+    /// Add one source frame. Returns (generation, index) to wrap it
+    /// in FECDATA, plus repairs to send if this filled the generation.
+    pub fn push(&mut self, frame: Vec<u8>, repairs_wanted: usize) -> (u32, u16, Vec<Repair>) {
+        let generation = self.generation;
+        let index = self.sources.len() as u16;
+        self.sources.push(frame);
+        let mut repairs = Vec::new();
+        if self.sources.len() >= GENERATION_K {
+            repairs = self.close(repairs_wanted);
+        }
+        (generation, index, repairs)
+    }
+
+    pub fn has_open(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    /// Close the open generation (timer flush) and emit its repairs.
+    pub fn flush(&mut self, repairs_wanted: usize) -> Vec<Repair> {
+        if self.sources.is_empty() {
+            return Vec::new();
+        }
+        self.close(repairs_wanted)
+    }
+
+    fn close(&mut self, repairs_wanted: usize) -> Vec<Repair> {
+        let generation = self.generation;
+        self.generation = self.generation.wrapping_add(1);
+        let sources = std::mem::take(&mut self.sources);
+        let mut seeds = Vec::new();
+        let mut repairs = Vec::new();
+        for _ in 0..repairs_wanted.min(64) {
+            let seed = self.next_seed();
+            seeds.push(seed);
+            repairs.push(make_repair(generation, &sources, seed));
+        }
+        self.recent.push((generation, sources, seeds, 0));
+        if self.recent.len() > MAX_RECENT {
+            self.recent.remove(0);
+        }
+        repairs
+    }
+
+    /// Answer a NACK entry: fresh repairs for a kept generation.
+    /// A repeated `try` is answered once (section 5.5).
+    pub fn answer_nack(&mut self, generation: u32, have: u16, try_count: u8) -> Vec<Repair> {
+        let Some(entry) = self.recent.iter_mut().find(|(id, ..)| *id == generation) else {
+            return Vec::new();
+        };
+        if try_count <= entry.3 && entry.3 != 0 {
+            return Vec::new();
+        }
+        entry.3 = try_count;
+        let missing = (entry.1.len() as u16).saturating_sub(have).max(1);
+        let sources = entry.1.clone();
+        let used = entry.2.clone();
+        let mut seeds = Vec::new();
+        for _ in 0..missing.min(64) {
+            let seed = loop {
+                let seed = self.next_seed();
+                if !used.contains(&seed) && !seeds.contains(&seed) {
+                    break seed;
+                }
+            };
+            seeds.push(seed);
+        }
+        if let Some(entry) = self.recent.iter_mut().find(|(id, ..)| *id == generation) {
+            entry.2.extend(&seeds);
+        }
+        seeds
+            .iter()
+            .map(|seed| make_repair(generation, &sources, *seed))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +468,68 @@ mod tests {
         dec.add_source(1, 0, frames[0].clone());
         let (e, coded) = make_repair(&frames, 7);
         assert!(dec.add_repair(1, 4, e, 7, coded).is_empty());
+    }
+
+    #[test]
+    fn encoder_repairs_recover_under_loss() {
+        // Simulate 20% loss over many generations: drop every 5th
+        // source, keep repairs; decoder must recover all missing.
+        let mut enc = FecEncoder::new();
+        let mut dec = FecDecoder::new();
+        let mut total = 0usize;
+        let mut recovered = 0usize;
+        let mut missing_total = 0usize;
+        for gen in 0..40u32 {
+            let frames: Vec<Vec<u8>> = (0..GENERATION_K)
+                .map(|i| format!("gen{gen}-frame{i}-{}", "y".repeat(i * 7 % 200)).into_bytes())
+                .collect();
+            let mut repairs = Vec::new();
+            for (i, f) in frames.iter().enumerate() {
+                let (g, idx, r) = enc.push(f.clone(), 4);
+                assert_eq!(g, gen);
+                assert_eq!(idx as usize, i);
+                repairs.extend(r);
+                total += 1;
+                if i % 5 == 4 {
+                    missing_total += 1; // lost on the path
+                } else {
+                    recovered += dec.add_source(g, idx, f.clone()).len();
+                }
+            }
+            assert_eq!(repairs.len(), 4);
+            for r in repairs {
+                recovered += dec.add_repair(r.generation, r.k, r.e, r.seed, r.coded).len();
+            }
+        }
+        assert_eq!(total, 40 * GENERATION_K);
+        assert_eq!(recovered, missing_total, "all lost sources rebuilt");
+    }
+
+    #[test]
+    fn encoder_flush_partial_and_nack() {
+        let mut enc = FecEncoder::new();
+        let mut dec = FecDecoder::new();
+        let frames: Vec<Vec<u8>> = (0..3).map(|i| vec![i as u8; 50]).collect();
+        for f in &frames {
+            enc.push(f.clone(), 2);
+        }
+        assert!(enc.has_open());
+        let repairs = enc.flush(2);
+        assert_eq!(repairs.len(), 2);
+        assert!(!enc.has_open());
+        // Only one source arrives; two repairs recover the other two.
+        dec.add_source(0, 0, frames[0].clone());
+        let mut got = Vec::new();
+        for r in repairs {
+            got.extend(dec.add_repair(r.generation, r.k, r.e, r.seed, r.coded));
+        }
+        got.sort();
+        assert_eq!(got, vec![frames[1].clone(), frames[2].clone()]);
+        // NACK answered once per try, fresh seeds.
+        let extra = enc.answer_nack(0, 1, 1);
+        assert_eq!(extra.len(), 2);
+        assert!(enc.answer_nack(0, 1, 1).is_empty());
+        assert_eq!(enc.answer_nack(0, 2, 2).len(), 1);
+        assert!(enc.answer_nack(999, 0, 1).is_empty());
     }
 }

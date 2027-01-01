@@ -271,7 +271,7 @@ async fn udp_associate(
     let mut client_addr: Option<SocketAddr> = None;
     // Hysteria2 UDP session for this associate, created on first use
     // (recreated if routing switches to a different HY2 outbound).
-    let mut hy2_session: Option<std::sync::Arc<crate::protocol_hy2::Hy2UdpSession>> = None;
+    let mut hy2_session: Option<std::sync::Arc<crate::outbound::UdpSession>> = None;
     let mut hy2_tag: Option<String> = None;
     loop {
         let hy2_recv = hy2_session.clone();
@@ -323,7 +323,7 @@ async fn udp_associate(
                         let kind = ctx.outbounds.get(&concrete).map(|o| o.kind.clone()).unwrap_or_default();
                         if kind == "direct" {
                             let _ = outbound.send_to(&data, (host.as_str(), port)).await;
-                        } else if kind == "hysteria2" {
+                        } else if kind == "hysteria2" || kind == "tsubasa" {
                             if hy2_session.is_none() || hy2_tag.as_deref() != Some(concrete.as_str()) {
                                 match ctx.outbounds.dial_udp(&concrete).await {
                                     Ok(session) => {
@@ -896,8 +896,8 @@ async fn handle_tproxy_udp_packet(
                 .get(&concrete)
                 .map(|o| o.kind.clone())
                 .unwrap_or_default();
-            if kind == "hysteria2" {
-                // Per-packet HY2 session: fine for request/response
+            if kind == "hysteria2" || kind == "tsubasa" {
+                // Per-packet node session: fine for request/response
                 // UDP (DNS etc.); multi-packet flows get a fresh
                 // session per packet until tproxy gains a session
                 // cache.

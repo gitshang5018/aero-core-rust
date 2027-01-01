@@ -64,15 +64,21 @@
   已接（tproxy 为逐包 session）。未做：gecko obfs、detour、
   ECH/uTLS 指纹。真实节点未验（本地沙箱禁 UDP，mock server
   集成测试标 ignore，`cargo test -- --ignored mock_server`）
-- tsubasa（阶段 3 批次 2 已落地最小可用）：独立 crate
+- tsubasa（阶段 3 已落地，v0.8.0）：独立 crate
   `crates/aero-tsubasa` + feature `tsubasa`（默认开，
   `--no-default-features` 可排除），附 LICENSE/NOTICE
   （PolyForm Noncommercial 1.0.0，非商业使用）。依据 PROTOCOL.md
-  独立实现 UDP + obfs=tls 子集：握手/数据包/DATA·FRAG 帧/FEC 接收
-  解码，TCP 经 smoltcp 用户态栈走 IP 包隧道（stream 层未在
-  PROTOCOL.md 规格化）。faketcp/look/hello/via/also/ports 节点
-  check 直接报错、不静默降级，继续用 Go 版。细节与限制见
-  `crates/aero-tsubasa/README.md`；真实服务端未验
+  独立实现 UDP + obfs=tls 子集：握手/数据包/DATA·FRAG 帧，
+  TCP 经 smoltcp 用户态栈、UDP 手工 IP 包走 IP 包隧道
+  （socks UDP ASSOCIATE / tproxy UDP 已接，stream 层未在
+  PROTOCOL.md 规格化）；FEC 双向：接收解码 + 按对端声明的
+  repairs/generation 发送 FECDATA/FECREPAIR、NACK 应答。
+  faketcp/look/hello/via/also/ports 节点 check 直接报错、
+  不静默降级，继续用 Go 版。细节与限制见
+  `crates/aero-tsubasa/README.md`；HK2/HK 真实节点已验
+  TCP/UDP DNS/出口与服务端路由一致
+- tuic/anytls：评估可做（无新依赖，TUIC 先 AnyTLS 后，
+  各一批次），当前无真实节点，排在路由器真机替换之后
 - 路由器实机替换验证，与 Go 版 sing-box-aero 做内存/CPU/速度对比
 
 ## 契约

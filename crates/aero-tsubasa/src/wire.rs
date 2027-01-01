@@ -344,6 +344,9 @@ pub enum Frame {
         seed: u32,
         coded: Vec<u8>,
     },
+    Nack {
+        entries: Vec<(u32, u16, u8)>, // generation, have, try
+    },
     Unknown {
         kind: u8,
     },
@@ -479,6 +482,18 @@ pub fn decode_frame(buf: &[u8]) -> Option<Frame> {
             // = 1 + 4 + 2 + 2 + 4 = 13 bytes, coded[e] follows.
             coded: b[13..].to_vec(),
         },
+        frame_type::NACK => {
+            let mut entries = Vec::new();
+            for i in 0..b[1] as usize {
+                let at = 2 + 7 * i;
+                entries.push((
+                    u32::from_be_bytes(b[at..at + 4].try_into().ok()?),
+                    u16::from_be_bytes([b[at + 4], b[at + 5]]),
+                    b[at + 6],
+                ));
+            }
+            Frame::Nack { entries }
+        }
         _ => Frame::Unknown { kind },
     })
 }
@@ -550,6 +565,32 @@ pub fn encode_frag_frame(message: u16, seq: u32, offset: u16, total: u16, data: 
     out.extend_from_slice(&total.to_be_bytes());
     out.extend_from_slice(&(data.len() as u16).to_be_bytes());
     out.extend_from_slice(data);
+    out
+}
+
+pub fn encode_fec_data_frame(generation: u32, index: u16, inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + inner.len());
+    out.push(frame_type::FECDATA);
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(inner);
+    out
+}
+
+pub fn encode_fec_repair_frame(
+    generation: u32,
+    k: u16,
+    e: u16,
+    seed: u32,
+    coded: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13 + coded.len());
+    out.push(frame_type::FECREPAIR);
+    out.extend_from_slice(&generation.to_be_bytes());
+    out.extend_from_slice(&k.to_be_bytes());
+    out.extend_from_slice(&e.to_be_bytes());
+    out.extend_from_slice(&seed.to_be_bytes());
+    out.extend_from_slice(coded);
     out
 }
 

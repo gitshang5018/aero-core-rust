@@ -160,23 +160,22 @@ impl Outbounds {
         }
     }
 
-    /// Open a UDP session through an outbound. Only hysteria2 is
-    /// supported here (phase 3 batch 1); direct UDP is handled by
-    /// the inbound's own socket, other node types return a clear
-    /// error. The returned session is one HY2 UDP session (unique
-    /// session ID); `send_to(host, port, data)` /
-    /// `recv_from() -> (source "host:port", payload)`.
-    pub async fn dial_udp(
-        self: &Arc<Self>,
-        tag: &str,
-    ) -> Result<Arc<crate::protocol_hy2::Hy2UdpSession>, BoxErr> {
+    /// Open a UDP session through an outbound (hysteria2 or
+    /// tsubasa); direct UDP is handled by the inbound's own socket,
+    /// other node types return a clear error.
+    pub async fn dial_udp(self: &Arc<Self>, tag: &str) -> Result<Arc<UdpSession>, BoxErr> {
         if tag == "block" {
             return Err("blocked by route rule".into());
         }
         let concrete = self.resolve(tag)?;
         let o = self.map.get(&concrete).unwrap().clone();
         match o.kind.as_str() {
-            "hysteria2" => self.hy2_client(&o)?.dial_udp().await,
+            "hysteria2" => Ok(Arc::new(UdpSession::Hy2(
+                self.hy2_client(&o)?.dial_udp().await?,
+            ))),
+            "tsubasa" => Ok(Arc::new(UdpSession::Tsubasa(
+                self.tsubasa_client(&o).await?.dial_udp().await?,
+            ))),
             k => Err(format!(
                 "udp via outbound {concrete} ({k}) not implemented yet"
             )
@@ -188,25 +187,42 @@ impl Outbounds {
     /// aero-tsubasa crate; unsupported node options (faketcp, look,
     /// via, also/ports) fail loudly there, never silently downgrade.
     #[cfg(feature = "tsubasa")]
+    async fn tsubasa_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<aero_tsubasa::Client>, BoxErr> {
+        let mut clients = self.tsubasa_clients.lock().await;
+        match clients.get(o.tag()) {
+            Some(c) => Ok(c.clone()),
+            None => {
+                let cfg = tsubasa_node_config(o)?;
+                let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
+                clients.insert(o.tag().to_string(), client.clone());
+                Ok(client)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "tsubasa"))]
+    async fn tsubasa_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<()>, BoxErr> {
+        Err(format!(
+            "outbound {} (tsubasa): built without the tsubasa feature;              rebuild with default features or use sing-box-aero for this node",
+            o.tag()
+        )
+        .into())
+    }
+
+    #[cfg(feature = "tsubasa")]
     async fn dial_tsubasa(
         self: &Arc<Self>,
         o: &Outbound,
         host: &str,
         port: u16,
     ) -> Result<BoxStream, BoxErr> {
-        let client = {
-            let mut clients = self.tsubasa_clients.lock().await;
-            match clients.get(o.tag()) {
-                Some(c) => c.clone(),
-                None => {
-                    let cfg = tsubasa_node_config(o)?;
-                    let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
-                    clients.insert(o.tag().to_string(), client.clone());
-                    client
-                }
-            }
-        };
-        let stream = client.dial(host, port).await?;
+        let stream = self.tsubasa_client(o).await?.dial(host, port).await?;
         Ok(boxed(stream))
     }
 
@@ -360,6 +376,36 @@ pub fn tsubasa_node_config(o: &Outbound) -> Result<aero_tsubasa::NodeConfig, Box
         ports,
         via: s("via"),
     })
+}
+
+/// A UDP session through a node outbound, protocol-erased for the
+/// inbounds: `send_to(host, port, data)` /
+/// `recv_from() -> (source "host:port", payload)`.
+pub enum UdpSession {
+    Hy2(Arc<crate::protocol_hy2::Hy2UdpSession>),
+    #[cfg(feature = "tsubasa")]
+    Tsubasa(aero_tsubasa::UdpSession),
+}
+
+impl UdpSession {
+    pub async fn send_to(&self, host: &str, port: u16, data: &[u8]) -> Result<(), BoxErr> {
+        match self {
+            UdpSession::Hy2(s) => s.send_to(host, port, data).await,
+            #[cfg(feature = "tsubasa")]
+            UdpSession::Tsubasa(s) => Ok(s.send_to(host, port, data).await?),
+        }
+    }
+
+    pub async fn recv_from(&self) -> Result<(String, Vec<u8>), BoxErr> {
+        match self {
+            UdpSession::Hy2(s) => s.recv_from().await,
+            #[cfg(feature = "tsubasa")]
+            UdpSession::Tsubasa(s) => {
+                let (src, data) = s.recv_from().await?;
+                Ok((src.to_string(), data))
+            }
+        }
+    }
 }
 
 /// Validate every hysteria2 outbound in the config (check + run), so

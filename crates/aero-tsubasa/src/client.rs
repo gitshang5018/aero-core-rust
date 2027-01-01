@@ -2,7 +2,7 @@
 //! over a userspace stack (smoltcp) whose IP packets ride DATA frames.
 
 use crate::crypto;
-use crate::fec::FecDecoder;
+use crate::fec::{FecDecoder, FecEncoder};
 use crate::wire::{self, field_tag, DecodedPacket, Field, Frame};
 use crate::Error;
 use sha2::{Digest, Sha256};
@@ -219,6 +219,17 @@ enum Cmd {
         dst: SocketAddrV4,
         reply: oneshot::Sender<Result<ConnStream, Error>>,
     },
+    UdpOpen {
+        reply: oneshot::Sender<Result<UdpSession, Error>>,
+    },
+    UdpSend {
+        id: u64,
+        dst: SocketAddrV4,
+        data: Vec<u8>,
+    },
+    UdpDrop {
+        id: u64,
+    },
     Data {
         id: u64,
         bytes: Vec<u8>,
@@ -325,6 +336,41 @@ impl Drop for ConnStream {
     }
 }
 
+/// One UDP session through the tunnel: datagrams ride IP packets in
+/// DATA frames; replies are demultiplexed by inner destination port.
+pub struct UdpSession {
+    id: u64,
+    cmd: mpsc::UnboundedSender<Cmd>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(SocketAddrV4, Vec<u8>)>>,
+}
+
+impl UdpSession {
+    pub async fn send_to(&self, host: &str, port: u16, data: &[u8]) -> Result<(), Error> {
+        let dst = resolve_destination(host, port).await?;
+        self.cmd
+            .send(Cmd::UdpSend {
+                id: self.id,
+                dst,
+                data: data.to_vec(),
+            })
+            .map_err(|_| "tsubasa client task gone".into())
+    }
+
+    /// Next reply datagram: (source, payload).
+    pub async fn recv_from(&self) -> Result<(SocketAddrV4, Vec<u8>), Error> {
+        let mut rx = self.rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| "tsubasa udp session closed (idle timeout or client gone)".into())
+    }
+}
+
+impl Drop for UdpSession {
+    fn drop(&mut self) {
+        let _ = self.cmd.send(Cmd::UdpDrop { id: self.id });
+    }
+}
+
 /// A tsubasa node client. Cheap to clone the handle via Arc at the
 /// call site; one session + one userspace stack per node.
 pub struct Client {
@@ -367,6 +413,20 @@ impl Client {
         task.memory_wire = Some((tx, rx));
         tokio::spawn(task.run(cmd_rx));
         Client { cmd: cmd_tx }
+    }
+
+    /// Open a UDP session through the tunnel. The session starts the
+    /// handshake if needed; datagrams queue until it is up.
+    pub async fn dial_udp(&self) -> Result<UdpSession, Error> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd
+            .send(Cmd::UdpOpen { reply: reply_tx })
+            .map_err(|_| "tsubasa client task gone")?;
+        match tokio::time::timeout(Duration::from_secs(25), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("tsubasa client task gone during udp open".into()),
+            Err(_) => Err("tsubasa udp open timed out".into()),
+        }
     }
 
     /// Dial a TCP connection to host:port through the tunnel.
@@ -452,6 +512,8 @@ const MAX_WIRE: usize = 1400;
 const KEEPALIVE_AFTER: Duration = Duration::from_secs(15);
 const SESSION_DEAD_AFTER: Duration = Duration::from_secs(50);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const FEC_FLUSH_AFTER: Duration = Duration::from_millis(100);
 
 struct VirtDevice {
     rx: VecDeque<Vec<u8>>,
@@ -491,6 +553,12 @@ impl smoltcp::phy::TxToken for TxToken<'_> {
         self.0.push_back(buf);
         r
     }
+}
+
+struct UdpSess {
+    local_port: u16,
+    to_app: mpsc::Sender<(SocketAddrV4, Vec<u8>)>,
+    last_active: Instant,
 }
 
 struct Conn {
@@ -564,6 +632,10 @@ struct Session {
     message: u16,
     replay: wire::ReplayWindow,
     fec: FecDecoder,
+    fec_enc: FecEncoder,
+    /// Repairs per generation the peer declared it wants (5.5).
+    peer_repairs_wanted: usize,
+    fec_open_since: Option<Instant>,
     frags: HashMap<u16, FragState>,
     seen_seqs: HashSet<u32>,
     max_seq: Option<u32>,
@@ -618,6 +690,7 @@ struct Task {
     device: VirtDevice,
     sockets: SocketSet<'static>,
     conns: HashMap<u64, Conn>,
+    udp_sessions: HashMap<u64, UdpSess>,
     next_conn_id: u64,
     next_local_port: u16,
     epoch: Instant,
@@ -667,12 +740,23 @@ impl Task {
             device,
             sockets: SocketSet::new(Vec::new()),
             conns: HashMap::new(),
+            udp_sessions: HashMap::new(),
             next_conn_id: 1,
             next_local_port: 49152,
             epoch,
             #[cfg(test)]
             memory_wire: None,
         }
+    }
+
+    fn alloc_local_port(&mut self) -> u16 {
+        let port = self.next_local_port;
+        self.next_local_port = if self.next_local_port >= 65535 {
+            49152
+        } else {
+            self.next_local_port + 1
+        };
+        port
     }
 
     fn now(&self) -> SmolInstant {
@@ -705,7 +789,7 @@ impl Task {
 
     fn loop_timeout(&mut self) -> Duration {
         let mut timeout = Duration::from_millis(250);
-        if !self.conns.is_empty() || self.handshake.is_some() {
+        if !self.conns.is_empty() || !self.udp_sessions.is_empty() || self.handshake.is_some() {
             timeout = Duration::from_millis(20);
         }
         if let Some(delay) = self.iface.poll_delay(self.now(), &self.sockets) {
@@ -759,12 +843,7 @@ impl Task {
                     tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                 );
                 let handle = self.sockets.add(socket);
-                let local_port = self.next_local_port;
-                self.next_local_port = if self.next_local_port >= 65535 {
-                    49152
-                } else {
-                    self.next_local_port + 1
-                };
+                let local_port = self.alloc_local_port();
                 let connect_result = {
                     let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                     socket.set_nagle_enabled(false);
@@ -801,6 +880,40 @@ impl Task {
                         connect_deadline: Instant::now() + Duration::from_secs(20),
                     },
                 );
+            }
+            Cmd::UdpOpen { reply } => {
+                let id = self.next_conn_id;
+                self.next_conn_id += 1;
+                let local_port = self.alloc_local_port();
+                let (tx, rx) = mpsc::channel::<(SocketAddrV4, Vec<u8>)>(256);
+                self.udp_sessions.insert(
+                    id,
+                    UdpSess {
+                        local_port,
+                        to_app: tx,
+                        last_active: Instant::now(),
+                    },
+                );
+                let _ = reply.send(Ok(UdpSession {
+                    id,
+                    cmd: self.cmd_tx.clone(),
+                    rx: tokio::sync::Mutex::new(rx),
+                }));
+            }
+            Cmd::UdpSend { id, dst, data } => {
+                if let Some(sess) = self.udp_sessions.get_mut(&id) {
+                    sess.last_active = Instant::now();
+                    let packet = build_udp_packet(self.cfg.inner, sess.local_port, dst, &data);
+                    // Rides the stack's outgoing queue: service_stack
+                    // sends it as an IP packet (queueing behind the
+                    // handshake if the session is not up yet).
+                    if self.device.tx.len() < 1024 {
+                        self.device.tx.push_back(packet);
+                    }
+                }
+            }
+            Cmd::UdpDrop { id } => {
+                self.udp_sessions.remove(&id);
             }
             Cmd::Data { id, bytes } => {
                 if let Some(conn) = self.conns.get_mut(&id) {
@@ -898,9 +1011,43 @@ impl Task {
         // Start a handshake when there is work and no session.
         if self.session.is_none()
             && self.handshake.is_none()
-            && (!self.queued_packets.is_empty() || self.conns.values().any(|c| c.reply.is_some()))
+            && (!self.queued_packets.is_empty()
+                || !self.device.tx.is_empty()
+                || self.conns.values().any(|c| c.reply.is_some()))
         {
             self.start_handshake().await;
+        }
+        // UDP session idle expiry.
+        self.udp_sessions
+            .retain(|_, sess| now.duration_since(sess.last_active) < UDP_IDLE_TIMEOUT);
+        // FEC generation timer flush: repairs for a partial
+        // generation go out promptly, sources already left.
+        let fec_flush_due = match &self.session {
+            Some(s) => {
+                s.fec_enc.has_open()
+                    && s.fec_open_since
+                        .map(|t| now.duration_since(t) >= FEC_FLUSH_AFTER)
+                        .unwrap_or(false)
+            }
+            None => false,
+        };
+        if fec_flush_due {
+            let repairs = {
+                let s = self.session.as_mut().unwrap();
+                s.fec_open_since = None;
+                let wanted = s.peer_repairs_wanted;
+                s.fec_enc.flush(wanted)
+            };
+            for repair in repairs {
+                let frame = wire::encode_fec_repair_frame(
+                    repair.generation,
+                    repair.k,
+                    repair.e,
+                    repair.seed,
+                    &repair.coded,
+                );
+                self.send_frame(&frame, &[], 0).await;
+            }
         }
         // Connect deadlines.
         let expired: Vec<u64> = self
@@ -1050,6 +1197,9 @@ impl Task {
                                 message: 0,
                                 replay: wire::ReplayWindow::new(),
                                 fec: FecDecoder::new(),
+                                fec_enc: FecEncoder::new(),
+                                peer_repairs_wanted: 0,
+                                fec_open_since: None,
                                 frags: HashMap::new(),
                                 seen_seqs: HashSet::new(),
                                 max_seq: None,
@@ -1113,9 +1263,9 @@ impl Task {
         sizes.extend_from_slice(&0u16.to_be_bytes()); // high
         sizes.extend_from_slice(&(MAX_WIRE as u16).to_be_bytes()); // largest
         let mut repairs = Vec::new();
-        repairs.extend_from_slice(&0u16.to_be_bytes()); // repairs wanted: none
+        repairs.extend_from_slice(&2u16.to_be_bytes()); // repairs wanted per generation
         repairs.extend_from_slice(&0u16.to_be_bytes()); // loss
-        repairs.push(0); // flags
+        repairs.push(0x01); // flags: answers NACKs
         vec![
             (
                 wire::declaration(field_tag::ADDRESSES, 1, &addresses),
@@ -1237,6 +1387,16 @@ impl Task {
                                 } else {
                                     Some(Duration::from_micros(micros as u64))
                                 };
+                            }
+                            if tag == field_tag::REPAIRS && field.value.len() >= 7 {
+                                let wanted =
+                                    u16::from_be_bytes([field.value[2], field.value[3]]) as usize;
+                                if wanted != s.peer_repairs_wanted {
+                                    eprintln!(
+                                        "[aero-tsubasa] peer wants {wanted} FEC repairs/generation"
+                                    );
+                                }
+                                s.peer_repairs_wanted = wanted;
                             }
                             if tag == field_tag::SIZES && field.value.len() >= 8 {
                                 s.peer_sizes = (
@@ -1363,6 +1523,24 @@ impl Task {
                     }
                 }
             }
+            Frame::Nack { entries } => {
+                let mut repairs = Vec::new();
+                if let Some(s) = &mut self.session {
+                    for (generation, have, try_count) in entries {
+                        repairs.extend(s.fec_enc.answer_nack(generation, have, try_count));
+                    }
+                }
+                for repair in repairs {
+                    let frame = wire::encode_fec_repair_frame(
+                        repair.generation,
+                        repair.k,
+                        repair.e,
+                        repair.seed,
+                        &repair.coded,
+                    );
+                    self.send_frame(&frame, &[], 0).await;
+                }
+            }
             Frame::None | Frame::Probe { .. } | Frame::Unknown { .. } => {}
         }
     }
@@ -1391,6 +1569,19 @@ impl Task {
             let floor = max.saturating_sub(8192);
             if s.seen_seqs.len() > 16384 {
                 s.seen_seqs.retain(|n| *n >= floor);
+            }
+        }
+        // UDP replies demultiplex to sessions by inner port; the
+        // userspace stack only sees TCP (and ICMP for it).
+        if let Some((src, dst_port, payload)) = parse_udp_packet(&packet) {
+            if let Some(sess) = self
+                .udp_sessions
+                .values_mut()
+                .find(|sess| sess.local_port == dst_port)
+            {
+                sess.last_active = Instant::now();
+                let _ = sess.to_app.try_send((src, payload));
+                return;
             }
         }
         if self.device.rx.len() < 1024 {
@@ -1481,6 +1672,44 @@ impl Task {
         self.send_frame(&frame, &[], pad_to).await;
     }
 
+    /// Send one application frame (DATA/FRAG), wrapping it in a FEC
+    /// generation when the peer declared it wants repairs (5.5).
+    async fn send_app_frame(&mut self, frame: Vec<u8>, pad_to: usize) {
+        let wanted = self
+            .session
+            .as_ref()
+            .map(|s| s.peer_repairs_wanted)
+            .unwrap_or(0);
+        if wanted == 0 {
+            self.send_frame(&frame, &[], pad_to).await;
+            return;
+        }
+        let (generation, index, repairs) = {
+            let s = self.session.as_mut().unwrap();
+            if !s.fec_enc.has_open() {
+                s.fec_open_since = Some(Instant::now());
+            }
+            s.fec_enc.push(frame.clone(), wanted)
+        };
+        let wrapped = wire::encode_fec_data_frame(generation, index, &frame);
+        self.send_frame(&wrapped, &[], pad_to).await;
+        if !repairs.is_empty() {
+            if let Some(s) = &mut self.session {
+                s.fec_open_since = None;
+            }
+            for repair in repairs {
+                let frame = wire::encode_fec_repair_frame(
+                    repair.generation,
+                    repair.k,
+                    repair.e,
+                    repair.seed,
+                    &repair.coded,
+                );
+                self.send_frame(&frame, &[], 0).await;
+            }
+        }
+    }
+
     async fn send_ip_packet(&mut self, packet: &[u8]) {
         if self.session.is_none() {
             if self.queued_packets.len() < 256 {
@@ -1500,7 +1729,7 @@ impl Task {
         let wire_len = data_frame_len + overhead;
         if wire_len <= max_wire && !self.in_lost_range(wire_len) {
             let frame = wire::encode_data_frame(seq, packet);
-            self.send_frame(&frame, &[], 0).await;
+            self.send_app_frame(frame, 0).await;
             return;
         }
         if wire_len <= max_wire && self.in_lost_range(wire_len) {
@@ -1509,7 +1738,7 @@ impl Task {
             let target = high as usize + 1;
             if target <= max_wire {
                 let frame = wire::encode_data_frame(seq, packet);
-                self.send_frame(&frame, &[], target - overhead).await;
+                self.send_app_frame(frame, target - overhead).await;
                 return;
             }
             let _ = low;
@@ -1541,7 +1770,7 @@ impl Task {
                         packet.len() as u16,
                         &packet[offset..offset + chunk],
                     );
-                    self.send_frame(&frame, &[], high as usize + 1 - overhead)
+                    self.send_app_frame(frame, high as usize + 1 - overhead)
                         .await;
                     return;
                 }
@@ -1559,7 +1788,7 @@ impl Task {
                 packet.len() as u16,
                 &packet[offset..offset + chunk],
             );
-            self.send_frame(&frame, &[], 0).await;
+            self.send_app_frame(frame, 0).await;
             offset += chunk;
         }
     }
@@ -1756,6 +1985,83 @@ impl Task {
         }
         progressed
     }
+}
+
+fn ip_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = header.chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let [last] = chunks.remainder() {
+        sum += (*last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// IPv4/UDP packet for one datagram (inner src = our tunnel address).
+fn build_udp_packet(src_ip: Ipv4Addr, src_port: u16, dst: SocketAddrV4, data: &[u8]) -> Vec<u8> {
+    let total = 20 + 8 + data.len();
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[6] = 0x40; // DF
+    pkt[8] = 64; // TTL
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src_ip.octets());
+    pkt[16..20].copy_from_slice(&dst.ip().octets());
+    let csum = ip_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst.port().to_be_bytes());
+    pkt[24..26].copy_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(data);
+    // UDP checksum over pseudo-header + segment.
+    let mut pseudo = Vec::with_capacity(12 + 8 + data.len());
+    pseudo.extend_from_slice(&src_ip.octets());
+    pseudo.extend_from_slice(&dst.ip().octets());
+    pseudo.push(0);
+    pseudo.push(17);
+    pseudo.extend_from_slice(&((8 + data.len()) as u16).to_be_bytes());
+    pseudo.extend_from_slice(&pkt[20..]);
+    let mut ucsum = ip_checksum(&pseudo);
+    if ucsum == 0 {
+        ucsum = 0xffff;
+    }
+    pkt[26..28].copy_from_slice(&ucsum.to_be_bytes());
+    pkt
+}
+
+/// Parse an IPv4/UDP packet: (source, destination port, payload).
+fn parse_udp_packet(packet: &[u8]) -> Option<(SocketAddrV4, u16, Vec<u8>)> {
+    if packet.len() < 28 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (packet[0] & 0x0f) as usize * 4;
+    if ihl < 20 || packet.len() < ihl + 8 || packet[9] != 17 {
+        return None;
+    }
+    // No fragment reassembly for UDP replies (DF path, small replies).
+    let frag = u16::from_be_bytes([packet[6], packet[7]]);
+    if frag & 0x3fff != 0 {
+        return None;
+    }
+    let src_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let udp = &packet[ihl..];
+    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+    let len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if len < 8 || len > udp.len() {
+        return None;
+    }
+    Some((
+        SocketAddrV4::new(src_ip, src_port),
+        dst_port,
+        udp[8..len].to_vec(),
+    ))
 }
 
 fn unix_seconds() -> u64 {
@@ -2004,10 +2310,19 @@ mod tests {
                             }
                         }
                         if !seen.is_empty() {
+                            // Declare repairs wanted = 2 (5.5) so the
+                            // client FEC-wraps its DATA frames.
+                            let mut repairs_decl = Vec::new();
+                            repairs_decl.extend_from_slice(&2u16.to_be_bytes());
+                            repairs_decl.extend_from_slice(&0u16.to_be_bytes());
+                            repairs_decl.push(0);
                             let pt = wire::encode_packet_plaintext(
                                 &[wire::frame_type::NONE],
                                 0,
-                                &[wire::seen_field(&seen)],
+                                &[
+                                    wire::seen_field(&seen),
+                                    wire::declaration(field_tag::REPAIRS, 1, &repairs_decl),
+                                ],
                             );
                             let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
                             counter += 1;
@@ -2023,9 +2338,43 @@ mod tests {
                             counter += 1;
                             udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr).await.unwrap();
                         }
-                        if let Frame::Data { data, .. } = decoded.frame {
+                        // Unwrap FEC generations (client sends them
+                        // once we declared repairs wanted).
+                        let frame = match decoded.frame {
+                            Frame::FecData { inner, .. } => {
+                                wire::decode_frame(&inner).unwrap_or(Frame::None)
+                            }
+                            Frame::FecRepair { .. } => Frame::None,
+                            other => other,
+                        };
+                        if let Frame::Data { data, .. } = frame {
                             assert!(declared_inner, "IP packet before inner-address declaration");
-                            device.rx.push_back(data);
+                            if let Some((src, dst_port, payload)) = parse_udp_packet(&data) {
+                                // UDP echo at 203.0.113.7:53.
+                                if dst_port == 53 {
+                                    let reply = build_udp_packet(
+                                        Ipv4Addr::new(203, 0, 113, 7),
+                                        53,
+                                        src,
+                                        &payload,
+                                    );
+                                    let frame = wire::encode_data_frame(seq, &reply);
+                                    seq += 1;
+                                    let pt = wire::encode_packet_plaintext(&frame, 0, &[]);
+                                    let dg = wire::seal_data_packet(
+                                        &key_s2c, session_id, counter, &pt,
+                                    );
+                                    counter += 1;
+                                    udp.send_to(
+                                        &crypto::obfs_wrap(&obfs_key, &dg),
+                                        client_addr,
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            } else {
+                                device.rx.push_back(data);
+                            }
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(2)) => {}
@@ -2108,6 +2457,51 @@ mod tests {
             .expect("EOF must arrive")
             .unwrap();
         assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn udp_packet_roundtrip_and_checksum() {
+        let pkt = build_udp_packet(
+            Ipv4Addr::new(10, 9, 0, 5),
+            49152,
+            SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
+            b"dns-query",
+        );
+        assert_eq!(ip_checksum(&pkt[..20]), 0);
+        let (src, dst_port, payload) = parse_udp_packet(&pkt).unwrap();
+        assert_eq!(src, SocketAddrV4::new(Ipv4Addr::new(10, 9, 0, 5), 49152));
+        assert_eq!(dst_port, 53);
+        assert_eq!(payload, b"dns-query");
+        assert!(parse_udp_packet(&pkt[..20]).is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_echo_through_mock_gateway() {
+        let psk = [43u8; 32];
+        let (server, tx, rx) = mock_gateway(psk);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        let validated = validate(&cfg).unwrap();
+        let client = Client::with_psk_memory(validated, psk, server, tx, rx).await;
+        let session = client.dial_udp().await.unwrap();
+        session
+            .send_to("203.0.113.7", 53, b"hello udp")
+            .await
+            .unwrap();
+        let (src, payload) = tokio::time::timeout(Duration::from_secs(10), session.recv_from())
+            .await
+            .expect("udp reply must not hang")
+            .unwrap();
+        assert_eq!(src, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 53));
+        assert_eq!(payload, b"hello udp");
+        // Second datagram on the same session (demux by port).
+        session.send_to("203.0.113.7", 53, b"again").await.unwrap();
+        let (_, payload) = tokio::time::timeout(Duration::from_secs(10), session.recv_from())
+            .await
+            .expect("second udp reply")
+            .unwrap();
+        assert_eq!(payload, b"again");
     }
 
     #[tokio::test]

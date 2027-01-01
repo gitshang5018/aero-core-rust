@@ -9,8 +9,10 @@
 //!   version 2, no capability bits announced
 //! - Section 4 data packets, section 5 DATA/FRAG frames carrying IP
 //!   packets, declarations/reports/seen, PROBE replies, keepalives
-//! - Section 5.5 FEC generation decoding on receipt
-//! - TCP forwarding through a userspace TCP stack (smoltcp) over the
+//! - Section 5.5 FEC generations both ways: decoding on receipt, and
+//!   sending sources in FECDATA plus repairs when the peer declares
+//!   it wants them; NACKs answered with fresh-seed repairs
+//! - TCP and UDP forwarding through a userspace TCP stack (smoltcp) over the
 //!   IP-packet tunnel: the server is a TUN gateway, so no stream layer
 //!   is needed. (The stream layer, capability bit 3, is explicitly not
 //!   specified by PROTOCOL.md, so it is not implemented.)
@@ -26,6 +28,6 @@ mod crypto;
 mod fec;
 mod wire;
 
-pub use client::{validate, Client, ConnStream, NodeConfig, Validated};
+pub use client::{validate, Client, ConnStream, NodeConfig, UdpSession, Validated};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

@@ -48,7 +48,7 @@ async fn run() -> Result<(), BoxErr> {
             println!(
                 "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy,hysteria2{}",
                 if cfg!(feature = "tsubasa") {
-                    ",tsubasa-udp-obfs"
+                    ",tsubasa-udp-obfs-fec"
                 } else {
                     ""
                 }
