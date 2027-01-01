@@ -6,7 +6,9 @@ use crate::stream::{boxed, BoxStream};
 use crate::tls::TlsOptions;
 use crate::transport::TransportOptions;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 pub struct Outbounds {
@@ -19,6 +21,10 @@ pub struct Outbounds {
     /// Lazily created hysteria2 clients by tag (phase 3 batch 1);
     /// each caches one multiplexed QUIC connection.
     hy2_clients: Mutex<HashMap<String, Arc<crate::protocol_hy2::Hy2Client>>>,
+    /// Kernel DNS engine for real (non-FakeIP) resolution of node
+    /// server and destination domains; set after construction.
+    dns: Mutex<Option<Arc<crate::dns::DnsEngine>>>,
+    addr_cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
     /// Lazily created tsubasa node clients by tag (phase 3 batch 2).
     #[cfg(feature = "tsubasa")]
     tsubasa_clients: tokio::sync::Mutex<HashMap<String, Arc<aero_tsubasa::Client>>>,
@@ -47,6 +53,8 @@ impl Outbounds {
             selected: Mutex::new(selected),
             delays: Mutex::new(HashMap::new()),
             hy2_clients: Mutex::new(HashMap::new()),
+            dns: Mutex::new(None),
+            addr_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "tsubasa")]
             tsubasa_clients: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -83,6 +91,103 @@ impl Outbounds {
     }
     pub fn delay(&self, tag: &str) -> i64 {
         *self.delays.lock().unwrap().get(tag).unwrap_or(&-1)
+    }
+
+    pub fn set_dns(&self, dns: Arc<crate::dns::DnsEngine>) {
+        *self.dns.lock().unwrap() = Some(dns);
+    }
+
+    fn is_fakeip(&self, ip: IpAddr) -> bool {
+        if let Some(dns) = self.dns.lock().unwrap().as_ref() {
+            if dns.is_fakeip(ip) {
+                return true;
+            }
+        }
+        matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+    }
+
+    /// Real IPs for a host via kernel DNS config (default domain
+    /// resolver first), cached 60s. System DNS is only a last resort
+    /// and FakeIP answers are filtered out, never dialed.
+    pub async fn resolve_ips(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return vec![ip];
+        }
+        let key = host.to_ascii_lowercase();
+        if let Some((at, ips)) = self.addr_cache.lock().unwrap().get(&key) {
+            if at.elapsed() < Duration::from_secs(60) {
+                return ips.clone();
+            }
+        }
+        let dns = self.dns.lock().unwrap().clone();
+        let mut ips = match &dns {
+            Some(d) => d.resolve_real(host, self).await,
+            None => Vec::new(),
+        };
+        if ips.is_empty() {
+            if let Ok(addrs) = tokio::net::lookup_host((host, 443)).await {
+                ips = addrs.map(|a| a.ip()).filter(|ip| !self.is_fakeip(*ip)).collect();
+            }
+        }
+        ips.dedup();
+        if ips.is_empty() {
+            // Negative cache 10s: avoid repeating slow DNS timeouts
+            // on every dial (delay tests especially).
+            self.addr_cache
+                .lock()
+                .unwrap()
+                .insert(key.clone(), (Instant::now() - Duration::from_secs(50), Vec::new()));
+        }
+        if !ips.is_empty() {
+            self.addr_cache
+                .lock()
+                .unwrap()
+                .insert(key, (Instant::now(), ips.clone()));
+        }
+        ips
+    }
+
+    /// TCP connect with happy-eyeballs stagger over resolved IPs.
+    pub async fn connect_host(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+    ) -> Result<TcpStream, BoxErr> {
+        let ips = self.resolve_ips(host).await;
+        if ips.is_empty() {
+            return Err(format!(
+                "resolve {host}: no real addresses (kernel DNS failed, system DNS only FakeIP?)"
+            )
+            .into());
+        }
+        let mut last_err: Option<BoxErr> = None;
+        let mut pending: Vec<tokio::task::JoinHandle<Result<TcpStream, std::io::Error>>> =
+            Vec::new();
+        for (i, ip) in ips.iter().take(4).enumerate() {
+            let addr = SocketAddr::new(*ip, port);
+            pending.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250 * i as u64)).await;
+                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))?
+            }));
+        }
+        while !pending.is_empty() {
+            let (done, _idx, rest) = futures_join_first(pending).await;
+            pending = rest;
+            match done {
+                Ok(Ok(stream)) => {
+                    for h in pending {
+                        h.abort();
+                    }
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Ok(Err(e)) => last_err = Some(e.into()),
+                Err(e) => last_err = Some(e.to_string().into()),
+            }
+        }
+        Err(format!("dial {host}:{port}: {}", last_err.map(|e| e.to_string()).unwrap_or_default()).into())
     }
 
     /// Resolve selector/urltest chains to a concrete outbound tag.
@@ -124,17 +229,14 @@ impl Outbounds {
             let o = this.map.get(&concrete).unwrap().clone();
             match o.kind.as_str() {
                 "direct" => {
-                    let stream = TcpStream::connect((host.as_str(), port))
-                        .await
-                        .map_err(|e| format!("direct dial {host}:{port}: {e}"))?;
-                    let _ = stream.set_nodelay(true);
+                    let stream = this.connect_host(&host, port).await?;
                     Ok(boxed(stream))
                 }
                 "block" => Err("blocked by route rule".into()),
                 "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" => {
                     this.dial_node(&o, &host, port).await
                 }
-                "hysteria2" => this.hy2_client(&o)?.dial_tcp(&host, port).await,
+                "hysteria2" => this.hy2_client(&o).await?.dial_tcp(&host, port).await,
                 "tsubasa" => this.dial_tsubasa(&o, &host, port).await,
                 k if o.is_placeholder_node() => Err(format!(
                     "outbound {concrete} ({k}) not implemented yet (phase 2/3)"
@@ -145,19 +247,38 @@ impl Outbounds {
         })
     }
 
-    fn hy2_client(
-        &self,
+    async fn hy2_client(
+        self: &Arc<Self>,
         o: &Outbound,
     ) -> Result<Arc<crate::protocol_hy2::Hy2Client>, BoxErr> {
-        let mut clients = self.hy2_clients.lock().unwrap();
-        match clients.get(o.tag()) {
-            Some(c) => Ok(c.clone()),
-            None => {
-                let client = crate::protocol_hy2::Hy2Client::new(o)?;
-                clients.insert(o.tag().to_string(), client.clone());
-                Ok(client)
+        if let Some(c) = self.hy2_clients.lock().unwrap().get(o.tag()) {
+            return Ok(c.clone());
+        }
+        // Pre-resolve server domain via kernel DNS (system DNS on the
+        // router returns FakeIP); keep original name as SNI.
+        let mut node = o.clone();
+        if let Some(server) = &o.server {
+            if server.parse::<IpAddr>().is_err() {
+                let ips = self.resolve_ips(server).await;
+                let ip = ips.first().ok_or_else(|| {
+                    format!("hysteria2 {}: resolve {server}: no real addresses", o.tag())
+                })?;
+                let tls = node
+                    .extra
+                    .entry("tls".into())
+                    .or_insert_with(|| serde_json::json!({}));
+                if tls.get("server_name").and_then(|v| v.as_str()).is_none() {
+                    tls["server_name"] = serde_json::json!(server);
+                }
+                node.server = Some(ip.to_string());
             }
         }
+        let client = crate::protocol_hy2::Hy2Client::new(&node)?;
+        self.hy2_clients
+            .lock()
+            .unwrap()
+            .insert(o.tag().to_string(), client.clone());
+        Ok(client)
     }
 
     /// Open a UDP session through an outbound (hysteria2 or
@@ -171,7 +292,7 @@ impl Outbounds {
         let o = self.map.get(&concrete).unwrap().clone();
         match o.kind.as_str() {
             "hysteria2" => Ok(Arc::new(UdpSession::Hy2(
-                self.hy2_client(&o)?.dial_udp().await?,
+                self.hy2_client(&o).await?.dial_udp().await?,
             ))),
             "tsubasa" => Ok(Arc::new(UdpSession::Tsubasa(
                 self.tsubasa_client(&o).await?.dial_udp().await?,
@@ -195,7 +316,14 @@ impl Outbounds {
         match clients.get(o.tag()) {
             Some(c) => Ok(c.clone()),
             None => {
-                let cfg = tsubasa_node_config(o)?;
+                let mut cfg = tsubasa_node_config(o)?;
+                if cfg.server.parse::<IpAddr>().is_err() {
+                    let ips = self.resolve_ips(&cfg.server).await;
+                    let ip = ips.iter().find(|i| i.is_ipv4()).or_else(|| ips.first()).ok_or_else(|| {
+                        format!("tsubasa {}: resolve {}: no real addresses", o.tag(), cfg.server)
+                    })?;
+                    cfg.server = ip.to_string();
+                }
                 let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
                 clients.insert(o.tag().to_string(), client.clone());
                 Ok(client)
@@ -222,7 +350,19 @@ impl Outbounds {
         host: &str,
         port: u16,
     ) -> Result<BoxStream, BoxErr> {
-        let stream = self.tsubasa_client(o).await?.dial(host, port).await?;
+        // IP-packet tunnel needs a real destination IP: resolve via
+        // kernel DNS, never system DNS (FakeIP on the router).
+        let dial_host = if host.parse::<IpAddr>().is_ok() {
+            host.to_string()
+        } else {
+            let ips = self.resolve_ips(host).await;
+            ips.iter()
+                .find(|i| i.is_ipv4())
+                .or_else(|| ips.first())
+                .map(|i| i.to_string())
+                .ok_or_else(|| format!("tsubasa dial {host}:{port}: no real addresses"))?
+        };
+        let stream = self.tsubasa_client(o).await?.dial(&dial_host, port).await?;
         Ok(boxed(stream))
     }
 
@@ -256,10 +396,7 @@ impl Outbounds {
             if let Some(detour) = o.extra.get("detour").and_then(|v| v.as_str()) {
                 self.dial_tcp(detour, &server, server_port).await?
             } else {
-                let tcp = TcpStream::connect((server.as_str(), server_port))
-                    .await
-                    .map_err(|e| format!("dial {} {server}:{server_port}: {e}", o.tag()))?;
-                let _ = tcp.set_nodelay(true);
+                let tcp = self.connect_host(&server, server_port).await?;
                 boxed(tcp)
             };
         let transport = TransportOptions::from_value(o.extra.get("transport"));
@@ -320,6 +457,24 @@ impl Outbounds {
         )
         .await?;
         crate::protocol::handshake(stream, o, host, port, header_sent, direct_flag).await
+    }
+}
+
+async fn futures_join_first(
+    mut pending: Vec<tokio::task::JoinHandle<Result<TcpStream, std::io::Error>>>,
+) -> (
+    Result<Result<TcpStream, std::io::Error>, tokio::task::JoinError>,
+    usize,
+    Vec<tokio::task::JoinHandle<Result<TcpStream, std::io::Error>>>,
+) {
+    loop {
+        for i in 0..pending.len() {
+            if pending[i].is_finished() {
+                let h = pending.remove(i);
+                return (h.await, i, pending);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

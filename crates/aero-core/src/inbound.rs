@@ -45,12 +45,11 @@ pub async fn route_and_dial(ctx: &Context, dst: &mut Destination) -> Result<Dial
                         .get(&concrete)
                         .map(|o| o.kind == "direct")
                         .unwrap_or(false);
+                    // Both direct and proxy get the domain: direct
+                    // resolves via kernel DNS in connect_host, proxy
+                    // nodes resolve server-side or pre-resolve there.
                     if is_direct {
-                        if let Some(ip) = ctx.dns.resolve(domain, &ctx.router, &ctx.outbounds).await {
-                            dial_host = ip.to_string();
-                        } else {
-                            dial_host = domain.clone();
-                        }
+                        dial_host = domain.clone();
                     } else {
                         dial_host = domain.clone();
                     }
@@ -321,8 +320,34 @@ async fn udp_associate(
                     RouteAction::Outbound(tag) => {
                         let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
                         let kind = ctx.outbounds.get(&concrete).map(|o| o.kind.clone()).unwrap_or_default();
+                        // Destination domain/FakeIP: resolve real IP via
+                        // kernel DNS (tsubasa IP tunnel + direct need it;
+                        // hy2 could take the domain, IP is fine too).
+                        let send_host = if let Ok(ip) = host.parse::<IpAddr>() {
+                            if ctx.dns.is_fakeip(ip) {
+                                match ctx.dns.fakeip_domain(ip) {
+                                    Some(d) => ctx
+                                        .outbounds
+                                        .resolve_ips(&d)
+                                        .await
+                                        .first()
+                                        .map(|i| i.to_string())
+                                        .unwrap_or_else(|| host.clone()),
+                                    None => host.clone(),
+                                }
+                            } else {
+                                host.clone()
+                            }
+                        } else {
+                            ctx.outbounds
+                                .resolve_ips(&host)
+                                .await
+                                .first()
+                                .map(|i| i.to_string())
+                                .unwrap_or_else(|| host.clone())
+                        };
                         if kind == "direct" {
-                            let _ = outbound.send_to(&data, (host.as_str(), port)).await;
+                            let _ = outbound.send_to(&data, (send_host.as_str(), port)).await;
                         } else if kind == "hysteria2" || kind == "tsubasa" {
                             if hy2_session.is_none() || hy2_tag.as_deref() != Some(concrete.as_str()) {
                                 match ctx.outbounds.dial_udp(&concrete).await {
@@ -338,7 +363,7 @@ async fn udp_associate(
                                 }
                             }
                             if let Some(session) = &hy2_session {
-                                if let Err(e) = session.send_to(&host, port, &data).await {
+                                if let Err(e) = session.send_to(&send_host, port, &data).await {
                                     eprintln!("[aero-core] udp via outbound {concrete}: {e}");
                                     // Dead connection: drop the session
                                     // so the next packet re-dials.

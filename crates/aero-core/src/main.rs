@@ -109,12 +109,29 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
             placeholders.join(", ")
         );
     }
+    let outbounds = Arc::new(Outbounds::new(&cfg));
+    let dns = Arc::new(dns::DnsEngine::new(&cfg)?);
+    outbounds.set_dns(dns.clone());
     let ctx = Arc::new(Context {
         router,
-        outbounds: Arc::new(Outbounds::new(&cfg)),
-        dns: Arc::new(dns::DnsEngine::new(&cfg)?),
+        outbounds,
+        dns,
     });
 
+    // Prewarm multiplexed node sessions (hy2/tsubasa) so the first
+    // delay test / connection does not pay handshake on a lossy line.
+    for o in &cfg.outbounds {
+        if matches!(o.kind.as_str(), "hysteria2" | "tsubasa") {
+            let ctx = ctx.clone();
+            let tag = o.tag().to_string();
+            tokio::spawn(async move {
+                match ctx.outbounds.dial_udp(&tag).await {
+                    Ok(_) => eprintln!("[aero-core] prewarmed {tag}"),
+                    Err(e) => eprintln!("[aero-core] prewarm {tag} failed: {e}"),
+                }
+            });
+        }
+    }
     let mut tasks = Vec::new();
     for ib in &cfg.inbounds {
         let tag = ib.tag.clone().unwrap_or_else(|| ib.kind.clone());

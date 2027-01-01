@@ -146,6 +146,7 @@ pub struct DnsEngine {
     servers: HashMap<String, DnsServer>,
     rules: Vec<DnsRule>,
     final_server: Option<String>,
+    default_resolver: Option<String>,
     fakeip: Mutex<FakeIp>,
     cache: Mutex<HashMap<(String, u16), (Instant, Vec<u8>)>>,
 }
@@ -189,10 +190,18 @@ impl DnsEngine {
             }
             final_server = dns.final_server.clone();
         }
+        let default_resolver = cfg.route.as_ref().and_then(|r| {
+            r.default_domain_resolver.as_ref().and_then(|v| {
+                v.as_str().map(String::from).or_else(|| {
+                    v.get("server").and_then(|s| s.as_str()).map(String::from)
+                })
+            })
+        });
         Ok(DnsEngine {
             servers,
             rules,
             final_server,
+            default_resolver,
             fakeip: Mutex::new(fakeip),
             cache: Mutex::new(HashMap::new()),
         })
@@ -387,7 +396,19 @@ impl DnsEngine {
                     "0.0.0.0:0"
                 })
                 .await?;
-                socket.connect((host.as_str(), port)).await?;
+                // DNS server address itself: IP in practice (bootstrap);
+                // a domain here falls back to system lookup but a
+                // FakeIP answer is refused, never dialed.
+                let addr: IpAddr = match host.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => tokio::net::lookup_host((host.as_str(), port))
+                        .await?
+                        .map(|a| a.ip())
+                        .find(|ip| !self.is_fakeip(*ip))
+                        .ok_or_else(|| format!("dns server {host}: only FakeIP answers"))?,
+                };
+                let _ = outbounds;
+                socket.connect((addr, port)).await?;
                 socket.send(query).await?;
                 let mut buf = vec![0u8; 4096];
                 let n = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf))
@@ -466,40 +487,73 @@ impl DnsEngine {
         }
     }
 
-    /// Resolve a domain to an IP via the final/direct server (for direct
-    /// dialing of FakeIP-recovered domains).
+    /// Resolve a domain to real IPs through the kernel DNS config,
+    /// never the system resolver (on the router that returns FakeIP).
+    /// Order: route.default_domain_resolver, then non-fakeip servers
+    /// with direct/no detour, then final. FakeIP-range answers are
+    /// discarded. A first, then AAAA.
+    pub async fn resolve_real(
+        &self,
+        domain: &str,
+        outbounds: &Arc<Outbounds>,
+    ) -> Vec<IpAddr> {
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return vec![ip];
+        }
+        let mut tags: Vec<String> = Vec::new();
+        let mut push = |t: &str| {
+            if self.servers.get(t).map(|s| s.kind != "fakeip").unwrap_or(false)
+                && !tags.iter().any(|x| x == t)
+            {
+                tags.push(t.to_string());
+            }
+        };
+        if let Some(t) = &self.default_resolver {
+            push(t);
+        }
+        for (t, s) in &self.servers {
+            if s.detour.as_deref().map(|d| d == "direct").unwrap_or(true) {
+                push(t);
+            }
+        }
+        if let Some(t) = &self.final_server {
+            push(t);
+        }
+        for qtype in [1u16, 28] {
+            let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in domain.trim_end_matches('.').split('.') {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label.as_bytes());
+            }
+            query.extend_from_slice(&[0, 0]);
+            query.extend_from_slice(&qtype.to_be_bytes());
+            query.extend_from_slice(&1u16.to_be_bytes());
+            for tag in &tags {
+                let rule = DnsRule::default();
+                if let Some(resp) = self
+                    .query_server(tag, &query, domain, qtype, &rule, outbounds)
+                    .await
+                {
+                    let ips: Vec<IpAddr> = parse_answers(&resp)
+                        .into_iter()
+                        .filter(|ip| !self.is_fakeip(*ip))
+                        .collect();
+                    if !ips.is_empty() {
+                        return ips;
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
     pub async fn resolve(
         &self,
         domain: &str,
-        router: &Router,
+        _router: &Router,
         outbounds: &Arc<Outbounds>,
     ) -> Option<IpAddr> {
-        if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Some(ip);
-        }
-        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in domain.split('.') {
-            query.push(label.len() as u8);
-            query.extend_from_slice(label.as_bytes());
-        }
-        query.extend_from_slice(&[0, 0, 1, 0, 1]);
-        // Bypass fakeip rules: query final server or first udp/https server.
-        let tag = self
-            .final_server
-            .clone()
-            .filter(|t| self.servers.get(t).map(|s| s.kind != "fakeip").unwrap_or(false))
-            .or_else(|| {
-                self.servers
-                    .iter()
-                    .find(|(_, s)| s.kind == "udp" || s.kind == "https")
-                    .map(|(t, _)| t.clone())
-            })?;
-        let rule = DnsRule::default();
-        let resp = self
-            .query_server(&tag, &query, domain, 1, &rule, outbounds)
-            .await?;
-        let _ = router;
-        parse_first_a(&resp)
+        self.resolve_real(domain, outbounds).await.into_iter().next()
     }
 }
 
@@ -632,6 +686,25 @@ fn min_answer_ttl(msg: &[u8]) -> Option<u32> {
         .map(|off| u32::from_be_bytes(msg[off + 4..off + 8].try_into().unwrap()))
         .min()
         .filter(|ttl| *ttl > 0)
+}
+
+pub fn parse_answers(msg: &[u8]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for off in rr_offsets(msg) {
+        if off + 10 > msg.len() {
+            continue;
+        }
+        let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
+        if rtype == 1 && rdlen == 4 && off + 14 <= msg.len() {
+            out.push(IpAddr::V4(Ipv4Addr::new(msg[off+10],msg[off+11],msg[off+12],msg[off+13])));
+        } else if rtype == 28 && rdlen == 16 && off + 26 <= msg.len() {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&msg[off + 10..off + 26]);
+            out.push(IpAddr::V6(Ipv6Addr::from(b)));
+        }
+    }
+    out
 }
 
 pub fn parse_first_a(msg: &[u8]) -> Option<IpAddr> {
