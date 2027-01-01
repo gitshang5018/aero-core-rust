@@ -32,6 +32,8 @@ pub struct DnsServer {
     pub inet6_range: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub bind_interface: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -396,6 +398,29 @@ impl DnsEngine {
                     "0.0.0.0:0"
                 })
                 .await?;
+                // bind_interface (pppoe-wan on the router): SO_BINDTODEVICE
+                // so the query bypasses tproxy DNS hijack / FakeIP.
+                #[cfg(target_os = "linux")]
+                if let Some(iface) = &server.bind_interface {
+                    use std::os::unix::io::AsRawFd;
+                    let cname = std::ffi::CString::new(iface.as_str())
+                        .map_err(|_| "bad bind_interface")?;
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            socket.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_BINDTODEVICE,
+                            cname.as_ptr() as *const libc::c_void,
+                            (iface.len() + 1) as libc::socklen_t,
+                        )
+                    };
+                    if rc != 0 {
+                        eprintln!(
+                            "[aero-core] dns bind_interface {iface} failed: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
                 // DNS server address itself: IP in practice (bootstrap);
                 // a domain here falls back to system lookup but a
                 // FakeIP answer is refused, never dialed.
@@ -525,7 +550,7 @@ impl DnsEngine {
                 query.push(label.len() as u8);
                 query.extend_from_slice(label.as_bytes());
             }
-            query.extend_from_slice(&[0, 0]);
+            query.push(0);
             query.extend_from_slice(&qtype.to_be_bytes());
             query.extend_from_slice(&1u16.to_be_bytes());
             for tag in &tags {
