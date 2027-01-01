@@ -1,0 +1,299 @@
+//! AeroWrt-generated sing-box config subset.
+//! Unknown fields are tolerated everywhere (serde default); missing
+//! required fields produce a clear error naming the section and index.
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Config {
+    #[serde(default)]
+    pub log: Option<Log>,
+    #[serde(default)]
+    pub dns: Option<Dns>,
+    #[serde(default)]
+    pub inbounds: Vec<Inbound>,
+    #[serde(default)]
+    pub outbounds: Vec<Outbound>,
+    #[serde(default)]
+    pub route: Option<Route>,
+    #[serde(default)]
+    pub experimental: Option<Experimental>,
+    #[serde(default)]
+    pub endpoints: Vec<Value>,
+    #[serde(default)]
+    pub certificate: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Log {
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Dns {
+    #[serde(default)]
+    pub servers: Vec<Value>,
+    #[serde(default)]
+    pub rules: Vec<Value>,
+    #[serde(default, rename = "final")]
+    pub final_server: Option<String>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Inbound {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Outbound {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// selector/urltest members
+    #[serde(default)]
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<String>,
+    #[serde(default)]
+    pub tolerance: Option<u64>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+impl Outbound {
+    pub fn tag(&self) -> &str {
+        self.tag.as_deref().unwrap_or(&self.kind)
+    }
+    /// Node protocol types parsed as placeholders in phase 1.
+    pub fn is_placeholder_node(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria2" | "tuic" | "anytls"
+                | "wireguard" | "tsubasa" | "socks" | "http"
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Route {
+    #[serde(default)]
+    pub rules: Vec<RouteRule>,
+    #[serde(default)]
+    pub rule_set: Vec<Value>,
+    #[serde(default, rename = "final")]
+    pub final_outbound: Option<String>,
+    #[serde(default)]
+    pub auto_detect_interface: Option<bool>,
+    #[serde(default)]
+    pub default_domain_resolver: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct RouteRule {
+    #[serde(default)]
+    pub inbound: Vec<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+    #[serde(default)]
+    pub domain_suffix: Vec<String>,
+    #[serde(default)]
+    pub domain_keyword: Vec<String>,
+    #[serde(default)]
+    pub ip_cidr: Vec<String>,
+    #[serde(default)]
+    pub rule_set: Vec<String>,
+    #[serde(default)]
+    pub port: Vec<u16>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub outbound: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct Experimental {
+    #[serde(default)]
+    pub clash_api: Option<ClashApi>,
+    #[serde(default)]
+    pub cache_file: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ClashApi {
+    #[serde(default)]
+    pub external_controller: Option<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub default_mode: Option<String>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, BoxErr> {
+        let cfg: Config =
+            serde_json::from_str(text).map_err(|e| format!("config parse error: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load(path: &str) -> Result<Config, BoxErr> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {path}: {e}"))?;
+        Self::parse(&text)
+    }
+
+    fn validate(&self) -> Result<(), BoxErr> {
+        if self.outbounds.is_empty() {
+            return Err("config error: outbounds is empty, at least one outbound required".into());
+        }
+        let mut tags = std::collections::HashSet::new();
+        for (i, o) in self.outbounds.iter().enumerate() {
+            if o.kind.is_empty() {
+                return Err(format!("config error: outbounds[{i}] missing \"type\"").into());
+            }
+            if !tags.insert(o.tag().to_string()) {
+                return Err(format!("config error: duplicate outbound tag \"{}\"", o.tag()).into());
+            }
+            if matches!(o.kind.as_str(), "selector" | "urltest") && o.outbounds.is_empty() {
+                return Err(format!(
+                    "config error: outbounds[{i}] ({}) missing \"outbounds\" members",
+                    o.tag()
+                )
+                .into());
+            }
+        }
+        for (i, o) in self.outbounds.iter().enumerate() {
+            for m in &o.outbounds {
+                if !tags.contains(m) {
+                    return Err(format!(
+                        "config error: outbounds[{i}] ({}) references unknown outbound \"{m}\"",
+                        o.tag()
+                    )
+                    .into());
+                }
+            }
+        }
+        for (i, ib) in self.inbounds.iter().enumerate() {
+            if ib.kind.is_empty() {
+                return Err(format!("config error: inbounds[{i}] missing \"type\"").into());
+            }
+            if matches!(ib.kind.as_str(), "mixed" | "tproxy" | "socks" | "http")
+                && ib.listen_port.is_none()
+            {
+                return Err(format!(
+                    "config error: inbounds[{i}] ({}) missing \"listen_port\"",
+                    ib.tag.as_deref().unwrap_or(&ib.kind)
+                )
+                .into());
+            }
+        }
+        if let Some(r) = &self.route {
+            if let Some(f) = &r.final_outbound {
+                if !tags.contains(f) {
+                    return Err(
+                        format!("config error: route.final references unknown outbound \"{f}\"")
+                            .into(),
+                    );
+                }
+            }
+            for (i, rule) in r.rules.iter().enumerate() {
+                if let Some(o) = &rule.outbound {
+                    if !tags.contains(o) {
+                        return Err(format!(
+                            "config error: route.rules[{i}] references unknown outbound \"{o}\""
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn outbound(&self, tag: &str) -> Option<&Outbound> {
+        self.outbounds.iter().find(|o| o.tag() == tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tolerates_unknown_fields() {
+        let c = Config::parse(
+            r#"{"future_field":1,"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":2080,"sniff":true}],
+                "outbounds":[{"type":"direct","tag":"direct","detour":"x"}],
+                "route":{"final":"direct","rules":[{"domain_suffix":["example.com"],"outbound":"direct","unknown":1}]},
+                "dns":{"servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15"}],"final":"dns-fakeip"},
+                "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.inbounds.len(), 1);
+        assert_eq!(c.outbounds[0].tag(), "direct");
+    }
+
+    #[test]
+    fn missing_listen_port_is_clear() {
+        let e = Config::parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"mixed-in"}],"outbounds":[{"type":"direct"}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("listen_port"), "{e}");
+    }
+
+    #[test]
+    fn unknown_final_is_clear() {
+        let e = Config::parse(
+            r#"{"outbounds":[{"type":"direct"}],"route":{"final":"nope"}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("route.final"), "{e}");
+    }
+
+    #[test]
+    fn placeholder_nodes_parse() {
+        let c = Config::parse(
+            r#"{"outbounds":[{"type":"vless","tag":"n1","server":"example.com","server_port":443,
+               "uuid":"00000000-0000-0000-0000-000000000000","transport":{"type":"xhttp","mode":"auto"}},
+               {"type":"tsubasa","tag":"HK2","server":"192.0.2.1","server_port":15300},
+               {"type":"selector","tag":"proxy","outbounds":["n1","HK2"],"default":"HK2"}],
+               "route":{"final":"proxy"}}"#,
+        )
+        .unwrap();
+        assert!(c.outbound("n1").unwrap().is_placeholder_node());
+        assert_eq!(c.outbound("proxy").unwrap().default.as_deref(), Some("HK2"));
+    }
+}
