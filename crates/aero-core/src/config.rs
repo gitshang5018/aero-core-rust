@@ -94,8 +94,7 @@ impl Outbound {
     pub fn is_placeholder_node(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria2" | "tuic" | "anytls"
-                | "wireguard" | "tsubasa" | "socks" | "http"
+            "vmess" | "hysteria2" | "tuic" | "anytls" | "wireguard" | "tsubasa"
         )
     }
 }
@@ -293,7 +292,8 @@ mod tests {
                "route":{"final":"proxy"}}"#,
         )
         .unwrap();
-        assert!(c.outbound("n1").unwrap().is_placeholder_node());
+        assert!(!c.outbound("n1").unwrap().is_placeholder_node());
+        assert!(c.outbound("HK2").unwrap().is_placeholder_node());
         assert_eq!(c.outbound("proxy").unwrap().default.as_deref(), Some("HK2"));
     }
 }

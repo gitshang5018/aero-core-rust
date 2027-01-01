@@ -1,6 +1,9 @@
 //! Outbound dispatch. Phase 1: direct works, selector/urltest resolve to
 //! a member, node protocols are placeholders with a clear error.
 use crate::config::{BoxErr, Config, Outbound};
+use crate::stream::{boxed, BoxStream};
+use crate::tls::TlsOptions;
+use crate::transport::TransportOptions;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::net::TcpStream;
@@ -92,27 +95,75 @@ impl Outbounds {
         Err("selector chain too deep (cycle?)".into())
     }
 
-    pub async fn dial_tcp(&self, tag: &str, host: &str, port: u16) -> Result<TcpStream, BoxErr> {
+    pub async fn dial_tcp(&self, tag: &str, host: &str, port: u16) -> Result<BoxStream, BoxErr> {
         if tag == "block" {
             return Err("blocked by route rule".into());
         }
         let concrete = self.resolve(tag)?;
-        let o = self.map.get(&concrete).unwrap();
+        let o = self.map.get(&concrete).unwrap().clone();
         match o.kind.as_str() {
             "direct" => {
                 let stream = TcpStream::connect((host, port))
                     .await
                     .map_err(|e| format!("direct dial {host}:{port}: {e}"))?;
                 let _ = stream.set_nodelay(true);
-                Ok(stream)
+                Ok(boxed(stream))
             }
             "block" => Err("blocked by route rule".into()),
+            "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" => {
+                self.dial_node(&o, host, port).await
+            }
             k if o.is_placeholder_node() => Err(format!(
-                "outbound {concrete} ({k}) not implemented yet (phase 2)"
+                "outbound {concrete} ({k}) not implemented yet (phase 2/3)"
             )
             .into()),
             k => Err(format!("unsupported outbound type {k} ({concrete})").into()),
         }
+    }
+
+    async fn dial_node(&self, o: &Outbound, host: &str, port: u16) -> Result<BoxStream, BoxErr> {
+        let server = o
+            .server
+            .clone()
+            .ok_or_else(|| format!("outbound {} missing server", o.tag()))?;
+        let server_port = o
+            .server_port
+            .ok_or_else(|| format!("outbound {} missing server_port", o.tag()))?;
+        // detour: dial the server through another outbound
+        let stream: BoxStream =
+            if let Some(detour) = o.extra.get("detour").and_then(|v| v.as_str()) {
+                Box::pin(self.dial_tcp(detour, &server, server_port)).await?
+            } else {
+                let tcp = TcpStream::connect((server.as_str(), server_port))
+                    .await
+                    .map_err(|e| format!("dial {} {server}:{server_port}: {e}", o.tag()))?;
+                let _ = tcp.set_nodelay(true);
+                boxed(tcp)
+            };
+        let transport = TransportOptions::from_value(o.extra.get("transport"));
+        let default_alpn: &[&str] = match transport.kind.as_deref() {
+            Some("ws") | Some("httpupgrade") => &["http/1.1"],
+            Some("grpc") | Some("http") => &["h2"],
+            _ => &[],
+        };
+        let tls_opts = TlsOptions::from_outbound(o);
+        let fallback_host = tls_opts
+            .server_name
+            .clone()
+            .unwrap_or_else(|| server.clone());
+        let (stream, _alpn) =
+            crate::tls::wrap(stream, &tls_opts, &server, default_alpn).await?;
+        let header = crate::protocol::request_header(o, host, port);
+        let early = match (&header, transport.kind.as_deref()) {
+            (Some(h), Some("ws")) if transport.max_early_data > 0 && h.len() <= transport.max_early_data => {
+                Some(h.as_slice())
+            }
+            _ => None,
+        };
+        let header_sent = early.is_some();
+        let stream =
+            crate::transport::wrap(stream, &transport, &fallback_host, early).await?;
+        crate::protocol::handshake(stream, o, host, port, header_sent).await
     }
 }
 

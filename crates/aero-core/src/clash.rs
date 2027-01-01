@@ -246,9 +246,9 @@ fn check_status(buf: &[u8]) -> Result<(), BoxErr> {
 }
 
 async fn tls_connect(
-    stream: TcpStream,
+    stream: crate::stream::BoxStream,
     host: &str,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, BoxErr> {
+) -> Result<tokio_rustls::client::TlsStream<crate::stream::BoxStream>, BoxErr> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };

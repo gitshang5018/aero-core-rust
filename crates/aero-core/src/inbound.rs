@@ -45,12 +45,12 @@ async fn handle(mut stream: TcpStream, inbound_tag: &str, ctx: &Context) -> Resu
     }
 }
 
-async fn relay(mut client: TcpStream, mut remote: TcpStream) -> Result<(), BoxErr> {
+async fn relay(mut client: TcpStream, mut remote: crate::stream::BoxStream) -> Result<(), BoxErr> {
     tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
     Ok(())
 }
 
-async fn dial(ctx: &Context, inbound: &str, host: &str, port: u16) -> Result<TcpStream, BoxErr> {
+async fn dial(ctx: &Context, inbound: &str, host: &str, port: u16) -> Result<crate::stream::BoxStream, BoxErr> {
     let dst = Destination {
         host: host.to_string(),
         port,

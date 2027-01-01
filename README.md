@@ -8,7 +8,7 @@
 
 只做 AeroWrt 实际生成的配置子集，不追求 sing-box 全功能兼容。
 
-### 阶段 1（当前，v0.1.0）
+### 阶段 1（v0.1.0）
 
 - 配置解析：inbounds（mixed/tproxy）、outbounds（direct/selector/urltest
   + 节点类型占位）、dns、route、experimental.clash_api；
@@ -24,12 +24,13 @@
 - 节点协议（vless/vmess/trojan/ss/hy2/tsubasa 等）只解析占位，
   拨号返回明确的 phase 2 错误
 
-### 阶段 2
+### 阶段 2（进行中，v0.2.0 批次 1）
 
-- vless/vmess/trojan/shadowsocks/tuic/anytls/socks
-  + ws/http/httpupgrade/grpc/xhttp 传输
-  （xhttp transport {type,host,path,mode} 原样透传，mode=auto 不解析；
-  三 mode 手写）
+- 已完成：TLS 客户端（rustls+ring，SNI/ALPN/insecure）+
+  vless/trojan/shadowsocks(2022+经典 AEAD)/socks/http 出站 +
+  ws（含 early data）/httpupgrade/grpc(gun-lite)/http 传输；
+  真实节点验证 alice10g vless-ws、trojan-ws、ss2022、alice vless-ws
+- 待做：vmess/tuic/anytls + xhttp 传输三 mode 手写
 - TLS 双后端：普通 TLS 用 rustls+ring；uTLS 指纹/Reality 用 boring
   fork 小补丁（预置 X25519 keyshare + 改写 session_id）
 - 加密原语 RustCrypto，VMess AEAD 手写，SS2022 用 shadowsocks crate
