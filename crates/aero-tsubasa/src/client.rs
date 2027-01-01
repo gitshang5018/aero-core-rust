@@ -257,7 +257,7 @@ struct FlowControl {
     waker: Mutex<Option<Waker>>,
 }
 
-const WRITE_CAP: usize = 64 * 1024;
+const WRITE_CAP: usize = 256 * 1024;
 
 impl AsyncRead for ConnStream {
     fn poll_read(
@@ -838,13 +838,17 @@ impl Task {
                     flow: flow.clone(),
                     write_closed: false,
                 };
-                // NOTE: >64KiB buffers break without TCP window
-                // scaling; throughput on lossy paths is window-bound
-                // until scaling is implemented (router finding).
-                let socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                    tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                // Window scaling: smoltcp derives the RFC 1323
+                // shift from the rx buffer size (2MiB -> shift 6)
+                // and advertises it in the SYN; Cubic keeps the
+                // in-flight burst sane on lossy paths. 64KiB
+                // capped downloads at ~145KB/s on the 600ms router
+                // path (real-machine finding).
+                let mut socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0u8; 2 * 1024 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
                 );
+                socket.set_congestion_control(tcp::CongestionControl::Cubic);
                 let handle = self.sockets.add(socket);
                 let local_port = self.alloc_local_port();
                 let connect_result = {
@@ -2281,9 +2285,11 @@ mod tests {
                 .add_default_ipv4_route(Ipv4Address::new(203, 0, 113, 1));
             let mut sockets = SocketSet::new(Vec::new());
             let mut echo = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
-                tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
+                tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
             );
+            echo.set_congestion_control(tcp::CongestionControl::Cubic);
+            let mut echo_pending: VecDeque<u8> = VecDeque::new();
             echo.listen(80).unwrap();
             let echo_handle = sockets.add(echo);
 
@@ -2386,15 +2392,20 @@ mod tests {
                 iface.poll(now, &mut device, &mut sockets);
                 {
                     let socket = sockets.get_mut::<tcp::Socket>(echo_handle);
-                    if socket.can_recv() && socket.can_send() {
-                        let mut data = vec![0u8; 32 * 1024];
+                    if socket.can_recv() && echo_pending.len() < 512 * 1024 {
+                        let mut data = vec![0u8; 64 * 1024];
                         if let Ok(n) = socket.recv_slice(&mut data) {
-                            if n > 0 {
-                                let _ = socket.send_slice(&data[..n]);
-                            }
+                            echo_pending.extend(&data[..n]);
                         }
                     }
-                    if !socket.may_recv() && !socket.can_recv() && socket.may_send() {
+                    if socket.can_send() && !echo_pending.is_empty() {
+                        let chunk: Vec<u8> =
+                            echo_pending.iter().take(64 * 1024).copied().collect();
+                        if let Ok(sent) = socket.send_slice(&chunk) {
+                            echo_pending.drain(..sent);
+                        }
+                    }
+                    if !socket.may_recv() && !socket.can_recv() && echo_pending.is_empty() && socket.may_send() {
                         socket.close();
                     }
                 }
@@ -2439,7 +2450,7 @@ mod tests {
         assert_eq!(&got, b"hello tsubasa");
 
         // Larger transfer: segmentation, windows, reassembly.
-        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
         let (mut rd, mut wr) = tokio::io::split(stream);
         let payload2 = payload.clone();
         let writer = tokio::spawn(async move {
