@@ -106,7 +106,7 @@ fn mbps_to_bps(v: Option<&Value>) -> u64 {
 }
 
 /// Parse a duration like "30s" / "500ms" / "2m" / bare seconds.
-fn parse_duration(s: &str) -> Option<Duration> {
+pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
     let (num, mult_ms) = if let Some(n) = s.strip_suffix("ms") {
         (n, 1u64)
@@ -187,7 +187,7 @@ pub fn parse_pin(s: &str) -> Result<[u8; 32], BoxErr> {
         .map_err(|_| format!("hysteria2 pin must decode to 32 bytes: {s:?}").into())
 }
 
-fn collect_pins(o: &Outbound) -> Result<Vec<[u8; 32]>, BoxErr> {
+pub(crate) fn collect_pins(o: &Outbound) -> Result<Vec<[u8; 32]>, BoxErr> {
     let tls = o.extra.get("tls");
     let mut raw: Vec<String> = Vec::new();
     let mut push = |v: Option<&Value>| match v {
@@ -1534,16 +1534,48 @@ impl rustls::client::danger::ServerCertVerifier for Hy2Verifier {
     }
 }
 
-#[allow(deprecated)] // ring is the chosen backend (no PQ key exchange)
 fn rustls_client_config(cfg: &Hy2Config) -> Result<Arc<rustls::ClientConfig>, BoxErr> {
+    quic_client_tls(cfg.insecure, &cfg.alpn, &cfg.pins, false, None)
+}
+
+pub(crate) fn parse_pem_certs(pem: &str) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[start + 27..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else { break };
+        let b64: String = after[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        if let Ok(der) = base64_decode(&b64) {
+            out.push(rustls::pki_types::CertificateDer::from(der));
+        }
+        rest = &after[end + 25..];
+    }
+    out
+}
+
+/// Shared QUIC TLS 1.3 client config (hysteria2 + tuic): WebPKI roots
+/// plus optional extra PEM roots, insecure/pin verifier, ALPN, SNI toggle.
+#[allow(deprecated)] // ring is the chosen backend (no PQ key exchange)
+pub(crate) fn quic_client_tls(
+    insecure: bool,
+    alpn: &[String],
+    pins: &[[u8; 32]],
+    disable_sni: bool,
+    certificate_pem: Option<&str>,
+) -> Result<Arc<rustls::ClientConfig>, BoxErr> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("hysteria2 tls config: {e}"))?;
-    let roots = rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let mut config = if cfg.insecure || !cfg.pins.is_empty() {
+    if let Some(pem) = certificate_pem {
+        for cert in parse_pem_certs(pem) {
+            let _ = roots.add(cert);
+        }
+    }
+    let mut config = if insecure || !pins.is_empty() {
         let sig_verifier =
             rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
                 .build()
@@ -1551,14 +1583,15 @@ fn rustls_client_config(cfg: &Hy2Config) -> Result<Arc<rustls::ClientConfig>, Bo
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Hy2Verifier {
-                pins: cfg.pins.clone(),
+                pins: pins.to_vec(),
                 sig_verifier,
             }))
             .with_no_client_auth()
     } else {
         builder.with_root_certificates(roots).with_no_client_auth()
     };
-    config.alpn_protocols = cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    config.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    config.enable_sni = !disable_sni;
     Ok(Arc::new(config))
 }
 

@@ -1,6 +1,6 @@
 //! Outbound dispatch: direct, selector/urltest resolution, node
 //! protocols (vless/vmess/trojan/shadowsocks/socks/http, hysteria2,
-//! tsubasa); tuic/anytls/wireguard are placeholders with a clear error.
+//! tsubasa, tuic, anytls, wireguard endpoint).
 use crate::config::{BoxErr, Config, Outbound};
 use crate::stream::{boxed, BoxStream};
 use crate::tls::TlsOptions;
@@ -21,6 +21,9 @@ pub struct Outbounds {
     /// Lazily created hysteria2 clients by tag (phase 3 batch 1);
     /// each caches one multiplexed QUIC connection.
     hy2_clients: Mutex<HashMap<String, Arc<crate::protocol_hy2::Hy2Client>>>,
+    tuic_clients: Mutex<HashMap<String, Arc<crate::protocol_tuic::TuicClient>>>,
+    anytls_clients: Mutex<HashMap<String, Arc<crate::protocol_anytls::AnyTlsClient>>>,
+    wg_clients: tokio::sync::Mutex<HashMap<String, Arc<crate::protocol_wireguard::WgClient>>>,
     /// Kernel DNS engine for real (non-FakeIP) resolution of node
     /// server and destination domains; set after construction.
     dns: Mutex<Option<Arc<crate::dns::DnsEngine>>>,
@@ -53,6 +56,9 @@ impl Outbounds {
             selected: Mutex::new(selected),
             delays: Mutex::new(HashMap::new()),
             hy2_clients: Mutex::new(HashMap::new()),
+            tuic_clients: Mutex::new(HashMap::new()),
+            anytls_clients: Mutex::new(HashMap::new()),
+            wg_clients: tokio::sync::Mutex::new(HashMap::new()),
             dns: Mutex::new(None),
             addr_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "tsubasa")]
@@ -237,6 +243,9 @@ impl Outbounds {
                     this.dial_node(&o, &host, port).await
                 }
                 "hysteria2" => this.hy2_client(&o).await?.dial_tcp(&host, port).await,
+                "tuic" => this.tuic_client(&o).await?.dial_tcp(&host, port).await,
+                "anytls" => this.anytls_client(&o)?.dial_tcp(&host, port).await,
+                "wireguard" => this.dial_wireguard(&o, &host, port).await,
                 "tsubasa" => this.dial_tsubasa(&o, &host, port).await,
                 k if o.is_placeholder_node() => Err(format!(
                     "outbound {concrete} ({k}) not implemented yet (phase 2/3)"
@@ -281,6 +290,158 @@ impl Outbounds {
         Ok(client)
     }
 
+    /// Pre-resolve a node server domain via kernel DNS (system DNS on
+    /// the router returns FakeIP); keep the original name as TLS SNI.
+    async fn preresolve_server(self: &Arc<Self>, o: &Outbound, proto: &str) -> Result<Outbound, BoxErr> {
+        let mut node = o.clone();
+        if let Some(server) = &o.server {
+            if server.parse::<IpAddr>().is_err() {
+                let ips = self.resolve_ips(server).await;
+                let ip = ips
+                    .iter()
+                    .find(|i| i.is_ipv4())
+                    .or_else(|| ips.first())
+                    .ok_or_else(|| {
+                        format!("{proto} {}: resolve {server}: no real addresses", o.tag())
+                    })?;
+                let tls = node
+                    .extra
+                    .entry("tls".into())
+                    .or_insert_with(|| serde_json::json!({}));
+                if tls.get("server_name").and_then(|v| v.as_str()).is_none() {
+                    tls["server_name"] = serde_json::json!(server);
+                }
+                node.server = Some(ip.to_string());
+            }
+        }
+        Ok(node)
+    }
+
+    async fn tuic_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<crate::protocol_tuic::TuicClient>, BoxErr> {
+        if let Some(c) = self.tuic_clients.lock().unwrap().get(o.tag()) {
+            return Ok(c.clone());
+        }
+        let node = self.preresolve_server(o, "tuic").await?;
+        let client = crate::protocol_tuic::TuicClient::new(&node)?;
+        self.tuic_clients
+            .lock()
+            .unwrap()
+            .insert(o.tag().to_string(), client.clone());
+        Ok(client)
+    }
+
+    fn anytls_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<crate::protocol_anytls::AnyTlsClient>, BoxErr> {
+        if let Some(c) = self.anytls_clients.lock().unwrap().get(o.tag()) {
+            return Ok(c.clone());
+        }
+        // Dial closure: detour stream or direct TCP, then TLS wrap
+        // (AnyTLS always TLS; reality/utls handled by tls::wrap).
+        let weak = Arc::downgrade(self);
+        let node = o.clone();
+        let dial: crate::protocol_anytls::DialFn = Arc::new(move || {
+            let weak = weak.clone();
+            let node = node.clone();
+            Box::pin(async move {
+                let this = weak
+                    .upgrade()
+                    .ok_or_else(|| -> BoxErr { "anytls: outbounds gone".into() })?;
+                let server = node
+                    .server
+                    .clone()
+                    .ok_or_else(|| format!("anytls {} missing server", node.tag()))?;
+                let server_port = node
+                    .server_port
+                    .ok_or_else(|| format!("anytls {} missing server_port", node.tag()))?;
+                let stream: BoxStream =
+                    if let Some(detour) = node.extra.get("detour").and_then(|v| v.as_str()) {
+                        if detour.is_empty() {
+                            crate::stream::boxed(this.connect_host(&server, server_port).await?)
+                        } else {
+                            this.dial_tcp(detour, &server, server_port).await?
+                        }
+                    } else {
+                        crate::stream::boxed(this.connect_host(&server, server_port).await?)
+                    };
+                let mut tls_opts = TlsOptions::from_outbound(&node);
+                tls_opts.enabled = true;
+                let (stream, _, _) =
+                    crate::tls::wrap(stream, &tls_opts, &server, &[]).await?;
+                Ok(stream)
+            })
+        });
+        let client = crate::protocol_anytls::AnyTlsClient::new(o, dial)?;
+        self.anytls_clients
+            .lock()
+            .unwrap()
+            .insert(o.tag().to_string(), client.clone());
+        Ok(client)
+    }
+
+    async fn wg_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<crate::protocol_wireguard::WgClient>, BoxErr> {
+        let mut clients = self.wg_clients.lock().await;
+        if let Some(c) = clients.get(o.tag()) {
+            return Ok(c.clone());
+        }
+        let cfg = crate::protocol_wireguard::WgConfig::from_outbound(o)?;
+        let mut peer_addrs = Vec::new();
+        for peer in &cfg.peers {
+            let ip = if let Ok(ip) = peer.address.parse::<IpAddr>() {
+                ip
+            } else {
+                let ips = self.resolve_ips(&peer.address).await;
+                *ips.iter()
+                    .find(|i| i.is_ipv4())
+                    .or_else(|| ips.first())
+                    .ok_or_else(|| {
+                        format!(
+                            "wireguard {}: resolve {}: no real addresses",
+                            o.tag(),
+                            peer.address
+                        )
+                    })?
+            };
+            peer_addrs.push(SocketAddr::new(ip, peer.port));
+        }
+        let client = crate::protocol_wireguard::WgClient::new(cfg, peer_addrs).await?;
+        clients.insert(o.tag().to_string(), client.clone());
+        Ok(client)
+    }
+
+    async fn dial_wireguard(
+        self: &Arc<Self>,
+        o: &Outbound,
+        host: &str,
+        port: u16,
+    ) -> Result<BoxStream, BoxErr> {
+        let client = self.wg_client(o).await?;
+        // Tunnel needs a real destination IP: resolve via kernel DNS.
+        let dial_host = if host.parse::<IpAddr>().is_ok() {
+            host.to_string()
+        } else {
+            let ips = self.resolve_ips(host).await;
+            let has_v4 = client
+                .config()
+                .addresses
+                .iter()
+                .any(|(ip, _)| ip.is_ipv4());
+            ips.iter()
+                .find(|i| i.is_ipv4() == has_v4)
+                .or_else(|| ips.first())
+                .map(|i| i.to_string())
+                .ok_or_else(|| format!("wireguard dial {host}:{port}: no real addresses"))?
+        };
+        client.dial_tcp(&dial_host, port).await
+    }
+
     /// Open a UDP session through an outbound (hysteria2 or
     /// tsubasa); direct UDP is handled by the inbound's own socket,
     /// other node types return a clear error.
@@ -294,6 +455,26 @@ impl Outbounds {
             "hysteria2" => Ok(Arc::new(UdpSession::Hy2(
                 self.hy2_client(&o).await?.dial_udp().await?,
             ))),
+            "tuic" => {
+                let client = self.tuic_client(&o).await?;
+                if *client.udp_mode() == crate::protocol_tuic::UdpMode::OverStream {
+                    let stream = client
+                        .dial_tcp(crate::protocol_anytls::UOT_MAGIC, 0)
+                        .await?;
+                    Ok(Arc::new(UdpSession::Uot(Arc::new(
+                        crate::protocol_anytls::UotUdpSession::new(stream),
+                    ))))
+                } else {
+                    Ok(Arc::new(UdpSession::Tuic(client.dial_udp().await?)))
+                }
+            }
+            "anytls" => Ok(Arc::new(UdpSession::Uot(
+                self.anytls_client(&o)?.dial_udp().await?,
+            ))),
+            "wireguard" => Ok(Arc::new(UdpSession::Wg {
+                session: self.wg_client(&o).await?.dial_udp().await?,
+                outbounds: Arc::downgrade(self),
+            })),
             "tsubasa" => Ok(Arc::new(UdpSession::Tsubasa(
                 self.tsubasa_client(&o).await?.dial_udp().await?,
             ))),
@@ -538,6 +719,12 @@ pub fn tsubasa_node_config(o: &Outbound) -> Result<aero_tsubasa::NodeConfig, Box
 /// `recv_from() -> (source "host:port", payload)`.
 pub enum UdpSession {
     Hy2(Arc<crate::protocol_hy2::Hy2UdpSession>),
+    Tuic(Arc<crate::protocol_tuic::TuicUdpSession>),
+    Uot(Arc<crate::protocol_anytls::UotUdpSession>),
+    Wg {
+        session: Arc<crate::protocol_wireguard::WgUdpSession>,
+        outbounds: std::sync::Weak<Outbounds>,
+    },
     #[cfg(feature = "tsubasa")]
     Tsubasa(aero_tsubasa::UdpSession),
 }
@@ -546,6 +733,27 @@ impl UdpSession {
     pub async fn send_to(&self, host: &str, port: u16, data: &[u8]) -> Result<(), BoxErr> {
         match self {
             UdpSession::Hy2(s) => s.send_to(host, port, data).await,
+            UdpSession::Tuic(s) => s.send_to(host, port, data).await,
+            UdpSession::Uot(s) => s.send_to(host, port, data).await,
+            UdpSession::Wg { session, outbounds } => {
+                // Tunnel needs a real IP; resolve domains via kernel DNS.
+                if host.parse::<IpAddr>().is_ok() {
+                    session.send_to(host, port, data).await
+                } else {
+                    let this = outbounds
+                        .upgrade()
+                        .ok_or_else(|| -> BoxErr { "wireguard udp: outbounds gone".into() })?;
+                    let ips = this.resolve_ips(host).await;
+                    let ip = ips
+                        .iter()
+                        .find(|i| i.is_ipv4())
+                        .or_else(|| ips.first())
+                        .ok_or_else(|| {
+                            format!("wireguard udp resolve {host}: no real addresses")
+                        })?;
+                    session.send_to(&ip.to_string(), port, data).await
+                }
+            }
             #[cfg(feature = "tsubasa")]
             UdpSession::Tsubasa(s) => Ok(s.send_to(host, port, data).await?),
         }
@@ -554,6 +762,9 @@ impl UdpSession {
     pub async fn recv_from(&self) -> Result<(String, Vec<u8>), BoxErr> {
         match self {
             UdpSession::Hy2(s) => s.recv_from().await,
+            UdpSession::Tuic(s) => s.recv_from().await,
+            UdpSession::Uot(s) => s.recv_from().await,
+            UdpSession::Wg { session, .. } => session.recv_from().await,
             #[cfg(feature = "tsubasa")]
             UdpSession::Tsubasa(s) => {
                 let (src, data) = s.recv_from().await?;
@@ -570,6 +781,26 @@ pub fn validate_hy2_outbounds(cfg: &Config) -> Result<(), BoxErr> {
     for o in &cfg.outbounds {
         if o.kind == "hysteria2" {
             crate::protocol_hy2::Hy2Config::from_outbound(o)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate every tuic/anytls/wireguard outbound (incl. wireguard
+/// endpoints, absorbed into outbounds) at startup.
+pub fn validate_batch_a_outbounds(cfg: &Config) -> Result<(), BoxErr> {
+    for o in &cfg.outbounds {
+        match o.kind.as_str() {
+            "tuic" => {
+                crate::protocol_tuic::TuicConfig::from_outbound(o)?;
+            }
+            "anytls" => {
+                crate::protocol_anytls::AnyTlsConfig::from_outbound(o)?;
+            }
+            "wireguard" => {
+                crate::protocol_wireguard::WgConfig::from_outbound(o)?;
+            }
+            _ => {}
         }
     }
     Ok(())

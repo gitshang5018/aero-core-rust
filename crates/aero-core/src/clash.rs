@@ -156,6 +156,9 @@ fn proxy_json(ctx: &Context, name: &str) -> Option<Value> {
         "shadowsocks" => "Shadowsocks",
         "hysteria2" => "Hysteria2",
         "tsubasa" => "Tsubasa",
+        "tuic" => "Tuic",
+        "anytls" => "AnyTLS",
+        "wireguard" => "WireGuard",
         other => other,
     };
     let delay = ctx.outbounds.delay(name);

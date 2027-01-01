@@ -348,7 +348,7 @@ async fn udp_associate(
                         };
                         if kind == "direct" {
                             let _ = outbound.send_to(&data, (send_host.as_str(), port)).await;
-                        } else if kind == "hysteria2" || kind == "tsubasa" {
+                        } else if matches!(kind.as_str(), "hysteria2" | "tsubasa" | "tuic" | "anytls" | "wireguard") {
                             if hy2_session.is_none() || hy2_tag.as_deref() != Some(concrete.as_str()) {
                                 match ctx.outbounds.dial_udp(&concrete).await {
                                     Ok(session) => {
@@ -921,7 +921,7 @@ async fn handle_tproxy_udp_packet(
                 .get(&concrete)
                 .map(|o| o.kind.clone())
                 .unwrap_or_default();
-            if kind == "hysteria2" || kind == "tsubasa" {
+            if matches!(kind.as_str(), "hysteria2" | "tsubasa" | "tuic" | "anytls" | "wireguard") {
                 // Per-packet node session: fine for request/response
                 // UDP (DNS etc.); multi-packet flows get a fresh
                 // session per packet until tproxy gains a session

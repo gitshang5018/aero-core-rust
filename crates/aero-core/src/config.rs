@@ -91,10 +91,10 @@ impl Outbound {
         self.tag.as_deref().unwrap_or(&self.kind)
     }
     /// Node protocol types parsed as placeholders (not yet implemented).
-    /// hysteria2 landed in phase 3 batch 1, tsubasa in batch 2
-    /// (aero-tsubasa crate).
+    /// hysteria2 landed in phase 3 batch 1, tsubasa in batch 2,
+    /// tuic/anytls/wireguard in batch A (v0.9.0): none remain.
     pub fn is_placeholder_node(&self) -> bool {
-        matches!(self.kind.as_str(), "tuic" | "anytls" | "wireguard")
+        false
     }
 }
 
@@ -212,10 +212,43 @@ pub struct ClashApi {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config, BoxErr> {
-        let cfg: Config =
+        let mut cfg: Config =
             serde_json::from_str(text).map_err(|e| format!("config parse error: {e}"))?;
+        cfg.absorb_wireguard_endpoints();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// sing-box WireGuard endpoints are selectable like outbounds
+    /// (selector members and route.final reference the endpoint tag),
+    /// so each wireguard endpoint is also exposed as an outbound with
+    /// the endpoint fields in `extra`. Other endpoint types (e.g.
+    /// tailscale) stay in `endpoints` for the unsupported check.
+    fn absorb_wireguard_endpoints(&mut self) {
+        for ep in &self.endpoints {
+            if ep.get("type").and_then(Value::as_str) != Some("wireguard") {
+                continue;
+            }
+            let Some(obj) = ep.as_object() else { continue };
+            let mut extra: HashMap<String, Value> = HashMap::new();
+            for (k, v) in obj {
+                if k != "type" && k != "tag" {
+                    extra.insert(k.clone(), v.clone());
+                }
+            }
+            self.outbounds.push(Outbound {
+                kind: "wireguard".to_string(),
+                tag: ep.get("tag").and_then(Value::as_str).map(String::from),
+                outbounds: Vec::new(),
+                default: None,
+                url: None,
+                interval: None,
+                tolerance: None,
+                server: None,
+                server_port: None,
+                extra,
+            });
+        }
     }
 
     pub fn load(path: &str) -> Result<Config, BoxErr> {
@@ -361,7 +394,7 @@ mod tests {
         assert!(!c.outbound("n1").unwrap().is_placeholder_node());
         assert!(!c.outbound("HK2").unwrap().is_placeholder_node());
         assert!(!c.outbound("hy2").unwrap().is_placeholder_node());
-        assert!(c.outbound("tuic1").unwrap().is_placeholder_node());
+        assert!(!c.outbound("tuic1").unwrap().is_placeholder_node());
         assert_eq!(c.outbound("proxy").unwrap().default.as_deref(), Some("HK2"));
     }
 }

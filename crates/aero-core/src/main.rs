@@ -4,6 +4,9 @@ mod sniff;
 mod protocol;
 mod protocol_vmess;
 mod protocol_hy2;
+mod protocol_tuic;
+mod protocol_anytls;
+mod protocol_wireguard;
 mod stream;
 mod tls;
 mod tls_reality;
@@ -46,7 +49,7 @@ async fn run() -> Result<(), BoxErr> {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
             println!(
-                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy,hysteria2{}",
+                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy,hysteria2,tuic,anytls,wireguard{}",
                 if cfg!(feature = "tsubasa") {
                     ",tsubasa-udp-obfs-fec"
                 } else {
@@ -76,6 +79,7 @@ async fn run() -> Result<(), BoxErr> {
             // Tsubasa nodes with options this build does not implement
             // (faketcp, look, via, also/ports) fail here, not at dial.
             outbound::validate_hy2_outbounds(&cfg)?;
+            outbound::validate_batch_a_outbounds(&cfg)?;
             outbound::validate_tsubasa_outbounds(&cfg)?;
             if cmd == "check" {
                 let router = Router::new(&cfg)?;
@@ -121,7 +125,7 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
     // Prewarm multiplexed node sessions (hy2/tsubasa) so the first
     // delay test / connection does not pay handshake on a lossy line.
     for o in &cfg.outbounds {
-        if matches!(o.kind.as_str(), "hysteria2" | "tsubasa") {
+        if matches!(o.kind.as_str(), "hysteria2" | "tsubasa" | "tuic") {
             let ctx = ctx.clone();
             let tag = o.tag().to_string();
             tokio::spawn(async move {

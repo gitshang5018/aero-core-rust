@@ -1,6 +1,6 @@
 [package]
 name = "aero-core"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Rust proxy core compatible with the AeroWrt-generated sing-box config subset"
@@ -44,6 +44,19 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 # RttEstimator) that quinn does not re-export; same ring backend.
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 blake2 = "0.10"
+# Batch A: WireGuard via boringtun noise::Tunn only (no device/ffi
+# features) + smoltcp userspace TCP (same version/features family as
+# aero-tsubasa, plus ipv6 for WARP addresses).
+boringtun = { version = "0.7.1", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-tcp-cubic",
+] }
 # Tsubasa (phase 3 batch 2): independent crate under PolyForm
 # Noncommercial 1.0.0 (see crates/aero-tsubasa/NOTICE); feature-isolated
 # so a build can exclude it with --no-default-features.

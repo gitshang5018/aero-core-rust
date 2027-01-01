@@ -36,7 +36,8 @@
   h2 与 http/1.1 均验证 204/出口 HK；stream-up/stream-one 经 CF CDN
   流式 body 被缓冲不可用（CDN 节点本就用 packet-up），直连/Reality
   场景随批次 3 验证
-- 待做：vmess AEAD 手写 + Reality（boring fork）；tuic/anytls 阶段 3
+- vmess AEAD 手写 + Reality 已落地（阶段 2 后续批次）；
+  tuic/anytls/wireguard 见阶段 3 批次 A
 - TLS 双后端：普通 TLS 用 rustls+ring；uTLS 指纹/Reality 用 boring
   fork 小补丁（预置 X25519 keyshare + 改写 session_id）
 - 加密原语 RustCrypto，VMess AEAD 手写，SS2022 用 shadowsocks crate
@@ -48,7 +49,8 @@
 - tproxy 入站完整实现（socket2+libc，UDP IP_RECVORIGDSTADDR 手写 cmsg）；
   direct 入站
 - urltest 自动测速选线、Clash API /connections 实时连接
-- WireGuard endpoint；Tailscale/ACME 暂缓，check 明确报错不静默
+- WireGuard endpoint 已落地（批次 A，见下）；
+  Tailscale/ACME 暂缓，check 明确报错不静默
 
 ### 阶段 3
 
@@ -77,8 +79,26 @@
   不静默降级，继续用 Go 版。细节与限制见
   `crates/aero-tsubasa/README.md`；HK2/HK 真实节点已验
   TCP/UDP DNS/出口与服务端路由一致
-- tuic/anytls：评估可做（无新依赖，TUIC 先 AnyTLS 后，
-  各一批次），当前无真实节点，排在路由器真机替换之后
+- tuic/anytls/wireguard（批次 A 已落地，v0.9.0）：
+  - TUIC v5：quinn QUIC + Authenticate（TLS exporter）+
+    Connect 流 + Packet（native datagram / quic uni stream /
+    udp_over_stream 三种 UDP 模式）+ Dissociate + Heartbeat，
+    cubic/bbr/new_reno、0-RTT 开关；本地 oracle 服务端验证
+    TCP 204 / UDP DNS / 连接复用
+  - AnyTLS v2：TLS + session 多路复用（SYN/PSH/FIN、
+    settings、padding scheme、UDP over TCP magic 地址）；
+    sing-box anytls inbound oracle 验证 TCP 204 / UDP DNS /
+    复用
+  - WireGuard endpoint（WARP 可用）：boringtun `noise::Tunn`
+    + smoltcp 用户态 TCP + 手工 UDP IP 包，单 peer 单任务；
+    sing-box endpoint 与 legacy outbound 两种配置形，
+    多 peer 按 allowed_ips 最长前缀选路，detour/system
+    明确报错。reserved 三字节发送前改写包头 byte1-3、
+    入站校验 WARP 回包（非零不符丢弃、零回包兼容）后
+    清零再 decapsulate；peer FIN 后数据排空即向应用交付
+    EOF（Connection: close 不挂死）。本地 boringtun oracle
+    + reserved relay 验证握手 / TCP 204 / UDP DNS / 复用；
+    真实 WARP 节点未验
 - 路由器实机替换验证，与 Go 版 sing-box-aero 做内存/CPU/速度对比
 
 ## 契约
