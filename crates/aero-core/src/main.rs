@@ -1,4 +1,6 @@
 mod clash;
+mod dns;
+mod sniff;
 mod protocol;
 mod protocol_vmess;
 mod stream;
@@ -10,6 +12,7 @@ mod config;
 mod inbound;
 mod outbound;
 mod router;
+mod ruleset;
 
 use config::{BoxErr, Config};
 use inbound::Context;
@@ -41,7 +44,7 @@ async fn run() -> Result<(), BoxErr> {
     match cmd {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
-            println!("aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision");
+            println!("aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy");
             Ok(())
         }
         "check" | "run" => {
@@ -63,10 +66,13 @@ async fn run() -> Result<(), BoxErr> {
                 return Err("unsupported: certificate/ACME is deferred, remove it or use sing-box-aero".into());
             }
             if cmd == "check" {
+                let router = Router::new(&cfg)?;
+                let _dns = dns::DnsEngine::new(&cfg)?;
                 println!(
-                    "config ok: {} inbounds, {} outbounds",
+                    "config ok: {} inbounds, {} outbounds, {} rule-set(s)",
                     cfg.inbounds.len(),
-                    cfg.outbounds.len()
+                    cfg.outbounds.len(),
+                    router.rule_sets.len()
                 );
                 return Ok(());
             }
@@ -77,13 +83,7 @@ async fn run() -> Result<(), BoxErr> {
 }
 
 async fn serve(cfg: Config) -> Result<(), BoxErr> {
-    let router = Router::new(&cfg);
-    if router.rule_set_placeholders > 0 {
-        eprintln!(
-            "[aero-core] warning: {} route rule(s) use rule_set, not loaded in phase 1 (never match)",
-            router.rule_set_placeholders
-        );
-    }
+    let router = Router::new(&cfg)?;
     let placeholders: Vec<&str> = cfg
         .outbounds
         .iter()
@@ -100,6 +100,7 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
     let ctx = Arc::new(Context {
         router,
         outbounds: Arc::new(Outbounds::new(&cfg)),
+        dns: Arc::new(dns::DnsEngine::new(&cfg)?),
     });
 
     let mut tasks = Vec::new();
@@ -115,13 +116,43 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
                 }));
             }
             "tproxy" => {
-                eprintln!(
-                    "[aero-core] warning: tproxy inbound {tag} parsed but not served in phase 1"
-                );
+                let port = ib.listen_port.unwrap();
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    inbound::serve_tproxy(&listen, port, tag, ctx).await
+                }));
+            }
+            "direct" => {
+                let port = ib.listen_port.unwrap();
+                let override_host = ib
+                    .extra
+                    .get("override_address")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let override_port = ib
+                    .extra
+                    .get("override_port")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u16);
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    inbound::serve_direct(&listen, port, tag, override_host, override_port, ctx)
+                        .await
+                }));
             }
             other => {
-                eprintln!("[aero-core] warning: inbound type {other} ({tag}) not served in phase 1");
+                eprintln!("[aero-core] warning: inbound type {other} ({tag}) not served");
             }
+        }
+    }
+    for o in &cfg.outbounds {
+        if o.kind == "urltest" {
+            let ctx = ctx.clone();
+            let group = o.clone();
+            tasks.push(tokio::spawn(async move {
+                urltest_loop(group, ctx).await;
+                Ok(())
+            }));
         }
     }
     if let Some(api) = cfg
@@ -151,4 +182,77 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
     tokio::signal::ctrl_c().await?;
     eprintln!("[aero-core] shutting down");
     Ok(())
+}
+
+
+fn parse_interval(s: Option<&str>) -> std::time::Duration {
+    let s = s.unwrap_or("3m");
+    let (num, mult) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else {
+        (s, 1000)
+    };
+    let ms = num.parse::<u64>().unwrap_or(180) * mult;
+    std::time::Duration::from_millis(ms.max(1000))
+}
+
+/// urltest auto-selection: periodically delay-test members (bounded
+/// concurrency), keep current selection within tolerance of the best.
+async fn urltest_loop(group: config::Outbound, ctx: Arc<Context>) {
+    let url = group
+        .url
+        .clone()
+        .unwrap_or_else(|| "https://cp.cloudflare.com/generate_204".into());
+    let interval = parse_interval(group.interval.as_deref());
+    let tolerance = group.tolerance.unwrap_or(50);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    loop {
+        let mut results: Vec<(String, u64)> = Vec::new();
+        // bounded concurrency: batches of 4 delay tests
+        for chunk in group.outbounds.chunks(4) {
+            let mut handles = Vec::new();
+            for member in chunk {
+                let outbounds = ctx.outbounds.clone();
+                let member = member.clone();
+                let url = url.clone();
+                handles.push(tokio::spawn(async move {
+                    let result = clash::delay_test(&outbounds, &member, &url, 5000).await;
+                    (member, result)
+                }));
+            }
+            for h in handles {
+                if let Ok((member, Ok(ms))) = h.await {
+                    ctx.outbounds.set_delay(&member, ms as i64);
+                    results.push((member, ms));
+                }
+            }
+        }
+        if let Some((best, best_ms)) = results.iter().min_by_key(|(_, ms)| *ms) {
+            let current = ctx.outbounds.selected(group.tag());
+            let current_ms = current
+                .as_ref()
+                .and_then(|c| results.iter().find(|(m, _)| m == c).map(|(_, ms)| *ms));
+            let switch = match current_ms {
+                Some(ms) => ms > best_ms + tolerance,
+                None => true,
+            };
+            if switch {
+                if let Ok(()) = ctx.outbounds.select(group.tag(), best) {
+                    eprintln!(
+                        "[aero-core] urltest {} selected {} ({}ms)",
+                        group.tag(),
+                        best,
+                        best_ms
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(interval).await;
+    }
 }

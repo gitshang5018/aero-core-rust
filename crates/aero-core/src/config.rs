@@ -113,30 +113,84 @@ pub struct Route {
     pub default_domain_resolver: Option<Value>,
 }
 
+pub fn string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+        None => Vec::new(),
+    })
+}
+
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct RouteRule {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<RouteRule>,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub inbound: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub domain: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub domain_suffix: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub domain_keyword: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub domain_regex: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub ip_cidr: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub source_ip_cidr: Vec<String>,
     #[serde(default)]
+    pub ip_is_private: bool,
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub rule_set: Vec<String>,
     #[serde(default)]
     pub port: Vec<u16>,
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub port_range: Vec<String>,
     #[serde(default)]
-    pub network: Option<String>,
+    pub source_port: Vec<u16>,
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub source_port_range: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub network: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub protocol: Vec<String>,
     #[serde(default)]
     pub outbound: Option<String>,
     #[serde(default)]
     pub action: Option<String>,
+    #[serde(default)]
+    pub query_type: Vec<Value>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+impl RouteRule {
+    pub fn query_types(&self) -> Vec<u16> {
+        self.query_type
+            .iter()
+            .filter_map(|v| match v {
+                Value::Number(n) => n.as_u64().map(|n| n as u16),
+                Value::String(s) => crate::dns::qtype_from_name(s),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -206,7 +260,7 @@ impl Config {
             if ib.kind.is_empty() {
                 return Err(format!("config error: inbounds[{i}] missing \"type\"").into());
             }
-            if matches!(ib.kind.as_str(), "mixed" | "tproxy" | "socks" | "http")
+            if matches!(ib.kind.as_str(), "mixed" | "tproxy" | "socks" | "http" | "direct")
                 && ib.listen_port.is_none()
             {
                 return Err(format!(
@@ -225,15 +279,26 @@ impl Config {
                     );
                 }
             }
-            for (i, rule) in r.rules.iter().enumerate() {
+            fn check_rule(
+                rule: &RouteRule,
+                tags: &std::collections::HashSet<String>,
+                path: &str,
+            ) -> Result<(), BoxErr> {
                 if let Some(o) = &rule.outbound {
                     if !tags.contains(o) {
                         return Err(format!(
-                            "config error: route.rules[{i}] references unknown outbound \"{o}\""
+                            "config error: {path} references unknown outbound \"{o}\""
                         )
                         .into());
                     }
                 }
+                for (i, sub) in rule.rules.iter().enumerate() {
+                    check_rule(sub, tags, &format!("{path}.rules[{i}]"))?;
+                }
+                Ok(())
+            }
+            for (i, rule) in r.rules.iter().enumerate() {
+                check_rule(rule, &tags, &format!("route.rules[{i}]"))?;
             }
         }
         Ok(())

@@ -99,7 +99,7 @@ async fn handle(mut stream: TcpStream, ctx: &Context) -> Result<(), BoxErr> {
                 .get("url")
                 .cloned()
                 .unwrap_or_else(|| "https://cp.cloudflare.com/generate_204".into());
-            match delay_test(ctx, name, &url, timeout_ms).await {
+            match delay_test(&ctx.outbounds, name, &url, timeout_ms).await {
                 Ok(ms) => {
                     ctx.outbounds.set_delay(name, ms as i64);
                     (200, json!({"delay": ms}))
@@ -188,10 +188,9 @@ fn proxies_json(ctx: &Context) -> Value {
 }
 
 /// Delay test: dial through the named outbound and issue an HTTP(S) GET.
-/// https URLs are used as given (no silent rewrite). Phase 1 can only
-/// complete the test for outbounds that resolve to direct.
-async fn delay_test(
-    ctx: &Context,
+/// https URLs are used as given (no silent rewrite).
+pub async fn delay_test(
+    outbounds: &Arc<crate::outbound::Outbounds>,
     name: &str,
     url: &str,
     timeout_ms: u64,
@@ -206,7 +205,7 @@ async fn delay_test(
     let (host, port) = split_host_port(authority, default_port);
     let start = Instant::now();
     let fut = async {
-        let stream = ctx.outbounds.dial_tcp(name, &host, port).await?;
+        let stream = outbounds.dial_tcp(name, &host, port).await?;
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: aero-core\r\nConnection: close\r\n\r\n"
         );
@@ -245,7 +244,7 @@ fn check_status(buf: &[u8]) -> Result<(), BoxErr> {
     }
 }
 
-async fn tls_connect(
+pub async fn tls_connect(
     stream: crate::stream::BoxStream,
     host: &str,
 ) -> Result<tokio_rustls::client::TlsStream<crate::stream::BoxStream>, BoxErr> {

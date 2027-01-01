@@ -1,8 +1,10 @@
-//! Mixed inbound: SOCKS5 (CONNECT + UDP ASSOCIATE) and HTTP CONNECT /
-//! plain HTTP proxy on one port, distinguished by the first byte.
+//! Inbounds: mixed/socks/http proxy, direct (DNS hijack), and tproxy
+//! (TCP + UDP with original-destination recovery). Sniffing and FakeIP
+//! domain recovery feed routing; destination address is preserved.
 use crate::config::BoxErr;
+use crate::dns::DnsEngine;
 use crate::outbound::Outbounds;
-use crate::router::{Destination, Router};
+use crate::router::{Destination, RouteAction, Router};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,8 +13,99 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 pub struct Context {
     pub router: Router,
     pub outbounds: Arc<Outbounds>,
+    pub dns: Arc<DnsEngine>,
 }
 
+pub enum DialOutcome {
+    Stream(crate::stream::BoxStream),
+    HijackDns,
+}
+
+/// Recover FakeIP domain, evaluate route, dial the chosen outbound.
+pub async fn route_and_dial(ctx: &Context, dst: &mut Destination) -> Result<DialOutcome, BoxErr> {
+    if dst.domain.is_none() {
+        if let Ok(ip) = dst.host.parse::<IpAddr>() {
+            if let Some(domain) = ctx.dns.fakeip_domain(ip) {
+                dst.domain = Some(domain);
+            }
+        }
+    }
+    match ctx.router.evaluate(dst) {
+        RouteAction::Reject => Err("blocked by route rule".into()),
+        RouteAction::HijackDns => Ok(DialOutcome::HijackDns),
+        RouteAction::Outbound(tag) => {
+            let mut dial_host = dst.host.clone();
+            if let Some(domain) = &dst.domain {
+                if ctx.dns.is_fakeip(dst.host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))) {
+                    // FakeIP: proxy outbounds get the domain; direct
+                    // resolves through the DNS engine first.
+                    let concrete = ctx.outbounds.resolve(&tag).unwrap_or_else(|_| tag.clone());
+                    let is_direct = ctx
+                        .outbounds
+                        .get(&concrete)
+                        .map(|o| o.kind == "direct")
+                        .unwrap_or(false);
+                    if is_direct {
+                        if let Some(ip) = ctx.dns.resolve(domain, &ctx.router, &ctx.outbounds).await {
+                            dial_host = ip.to_string();
+                        } else {
+                            dial_host = domain.clone();
+                        }
+                    } else {
+                        dial_host = domain.clone();
+                    }
+                }
+            }
+            let stream = ctx.outbounds.dial_tcp(&tag, &dial_host, dst.port).await?;
+            Ok(DialOutcome::Stream(stream))
+        }
+    }
+}
+
+async fn sniff_into(stream: &TcpStream, ctx: &Context, dst: &mut Destination) {
+    if ctx.router.needs_sniff(dst) {
+        let result = crate::sniff::sniff_tcp(stream).await;
+        if result.protocol.is_some() {
+            dst.protocol = result.protocol;
+        }
+        if dst.domain.is_none() {
+            dst.domain = result.domain;
+        }
+    }
+}
+
+async fn relay(
+    mut client: TcpStream,
+    mut remote: crate::stream::BoxStream,
+) -> Result<(), BoxErr> {
+    tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
+    Ok(())
+}
+
+/// DNS-over-TCP hijack: length-prefixed queries in, responses out.
+async fn serve_dns_tcp(mut stream: TcpStream, ctx: &Context) -> Result<(), BoxErr> {
+    loop {
+        let mut len_buf = [0u8; 2];
+        match stream.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > 65535 {
+            return Ok(());
+        }
+        let mut query = vec![0u8; len];
+        stream.read_exact(&mut query).await?;
+        if let Some(resp) = ctx.dns.handle(&query, &ctx.router, &ctx.outbounds).await {
+            stream
+                .write_all(&(resp.len() as u16).to_be_bytes())
+                .await?;
+            stream.write_all(&resp).await?;
+        }
+    }
+}
+
+// ---------- mixed / socks / http ----------
 pub async fn serve_mixed(
     listen: &str,
     port: u16,
@@ -24,55 +117,43 @@ pub async fn serve_mixed(
         .map_err(|e| format!("mixed inbound {tag} bind {listen}:{port}: {e}"))?;
     eprintln!("[aero-core] mixed inbound {tag} listening on {listen}:{port}");
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         let ctx = ctx.clone();
         let tag = tag.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(stream, &tag, &ctx).await {
+            if let Err(e) = handle(stream, peer, &tag, &ctx).await {
                 eprintln!("[aero-core] connection error: {e}");
             }
         });
     }
 }
 
-async fn handle(mut stream: TcpStream, inbound_tag: &str, ctx: &Context) -> Result<(), BoxErr> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
-    if first[0] == 0x05 {
-        handle_socks5(stream, inbound_tag, ctx).await
-    } else {
-        handle_http(stream, first[0], inbound_tag, ctx).await
-    }
-}
-
-async fn relay(mut client: TcpStream, mut remote: crate::stream::BoxStream) -> Result<(), BoxErr> {
-    tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
-    Ok(())
-}
-
-async fn dial(ctx: &Context, inbound: &str, host: &str, port: u16) -> Result<crate::stream::BoxStream, BoxErr> {
-    let dst = Destination {
-        host: host.to_string(),
-        port,
-        network: "tcp",
-        inbound: inbound.to_string(),
-    };
-    let tag = ctx.router.route(&dst).to_string();
-    ctx.outbounds.dial_tcp(&tag, host, port).await
-}
-
-// ---------- SOCKS5 ----------
-async fn handle_socks5(
+async fn handle(
     mut stream: TcpStream,
+    peer: SocketAddr,
     inbound_tag: &str,
     ctx: &Context,
 ) -> Result<(), BoxErr> {
-    // greeting: VER already consumed, NMETHODS + METHODS
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).await?;
+    if first[0] == 0x05 {
+        handle_socks5(stream, peer, inbound_tag, ctx).await
+    } else {
+        handle_http(stream, first[0], peer, inbound_tag, ctx).await
+    }
+}
+
+async fn handle_socks5(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    inbound_tag: &str,
+    ctx: &Context,
+) -> Result<(), BoxErr> {
     let mut hdr = [0u8; 1];
     stream.read_exact(&mut hdr).await?;
     let mut methods = vec![0u8; hdr[0] as usize];
     stream.read_exact(&mut methods).await?;
-    stream.write_all(&[0x05, 0x00]).await?; // no auth
+    stream.write_all(&[0x05, 0x00]).await?;
 
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
@@ -83,13 +164,22 @@ async fn handle_socks5(
     let (host, port) = read_socks_addr(&mut stream, req[3]).await?;
     match cmd {
         0x01 => {
-            // CONNECT
-            match dial(ctx, inbound_tag, &host, port).await {
-                Ok(remote) => {
+            let mut dst = Destination::new(&host, port, "tcp", inbound_tag);
+            dst.source_ip = Some(peer.ip());
+            dst.source_port = Some(peer.port());
+            sniff_into(&stream, ctx, &mut dst).await;
+            match route_and_dial(ctx, &mut dst).await {
+                Ok(DialOutcome::Stream(remote)) => {
                     stream
                         .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                         .await?;
                     relay(stream, remote).await
+                }
+                Ok(DialOutcome::HijackDns) => {
+                    stream
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await?;
+                    serve_dns_tcp(stream, ctx).await
                 }
                 Err(e) => {
                     let _ = stream
@@ -99,7 +189,7 @@ async fn handle_socks5(
                 }
             }
         }
-        0x03 => udp_associate(stream, inbound_tag, ctx).await,
+        0x03 => udp_associate(stream, peer, inbound_tag, ctx).await,
         _ => {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -137,21 +227,27 @@ async fn read_socks_addr(stream: &mut TcpStream, atyp: u8) -> Result<(String, u1
 
 async fn udp_associate(
     mut stream: TcpStream,
-    _inbound_tag: &str,
-    _ctx: &Context,
+    peer: SocketAddr,
+    inbound_tag: &str,
+    ctx: &Context,
 ) -> Result<(), BoxErr> {
-    // Phase 1: UDP relay is direct-only (route/outbound UDP in phase 2).
-    let relay = UdpSocket::bind("0.0.0.0:0").await?;
+    let relay = UdpSocket::bind(if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
     let local = relay.local_addr()?;
-    let mut reply = vec![0x05, 0x00, 0x00, 0x01];
+    let mut reply = vec![0x05, 0x00, 0x00];
     match local.ip() {
-        IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
-        IpAddr::V6(_) => reply.extend_from_slice(&[0, 0, 0, 0]),
+        IpAddr::V4(ip) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&ip.octets());
+        }
     }
     reply.extend_from_slice(&local.port().to_be_bytes());
     stream.write_all(&reply).await?;
 
-    let outbound = UdpSocket::bind("0.0.0.0:0").await?;
+    let outbound = UdpSocket::bind(if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
     let mut buf = vec![0u8; 65535];
     let mut obuf = vec![0u8; 65535];
     let mut ctrl = [0u8; 1];
@@ -161,33 +257,68 @@ async fn udp_associate(
             r = relay.recv_from(&mut buf) => {
                 let (n, from) = r?;
                 client_addr = Some(from);
-                // SOCKS5 UDP header: RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT DATA
                 if n < 4 || buf[2] != 0 { continue; }
-                let (host, port, hdr_len) = match parse_udp_header(&buf[..n]) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let _ = outbound.send_to(&buf[hdr_len..n], (host.as_str(), port)).await;
+                let Some((host, port, hdr_len)) = parse_udp_header(&buf[..n]) else { continue };
+                let data = buf[hdr_len..n].to_vec();
+                let mut dst = Destination::new(&host, port, "udp", inbound_tag);
+                dst.source_ip = Some(from.ip());
+                dst.source_port = Some(from.port());
+                let sniffed = crate::sniff::sniff_udp(&data);
+                dst.protocol = sniffed.protocol;
+                dst.domain = sniffed.domain;
+                match ctx.router.evaluate(&dst) {
+                    RouteAction::Reject => continue,
+                    RouteAction::HijackDns => {
+                        if let Some(resp) = ctx.dns.handle(&data, &ctx.router, &ctx.outbounds).await {
+                            let pkt = socks_udp_packet(&host, port, &resp);
+                            let _ = relay.send_to(&pkt, from).await;
+                        }
+                    }
+                    RouteAction::Outbound(tag) => {
+                        let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
+                        let is_direct = ctx.outbounds.get(&concrete).map(|o| o.kind == "direct").unwrap_or(false);
+                        if is_direct {
+                            let _ = outbound.send_to(&data, (host.as_str(), port)).await;
+                        } else {
+                            eprintln!("[aero-core] udp via outbound {concrete} not implemented, dropping");
+                        }
+                    }
+                }
             }
             r = outbound.recv_from(&mut obuf) => {
                 let (n, from) = r?;
                 if let Some(client) = client_addr {
-                    let mut pkt = vec![0, 0, 0];
-                    match from.ip() {
-                        IpAddr::V4(ip) => { pkt.push(0x01); pkt.extend_from_slice(&ip.octets()); }
-                        IpAddr::V6(ip) => { pkt.push(0x04); pkt.extend_from_slice(&ip.octets()); }
-                    }
-                    pkt.extend_from_slice(&from.port().to_be_bytes());
-                    pkt.extend_from_slice(&obuf[..n]);
+                    let pkt = socks_udp_packet(&from.ip().to_string(), from.port(), &obuf[..n]);
                     let _ = relay.send_to(&pkt, client).await;
                 }
             }
             r = stream.read(&mut ctrl) => {
-                // TCP control connection closed -> end association
                 if matches!(r, Ok(0) | Err(_)) { return Ok(()); }
             }
         }
     }
+}
+
+fn socks_udp_packet(host: &str, port: u16, data: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0, 0, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            pkt.push(0x01);
+            pkt.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            pkt.push(0x04);
+            pkt.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            pkt.push(0x03);
+            pkt.push(host.len() as u8);
+            pkt.extend_from_slice(host.as_bytes());
+        }
+    }
+    pkt.extend_from_slice(&port.to_be_bytes());
+    pkt.extend_from_slice(data);
+    pkt
 }
 
 fn parse_udp_header(buf: &[u8]) -> Option<(String, u16, usize)> {
@@ -226,10 +357,10 @@ fn parse_udp_header(buf: &[u8]) -> Option<(String, u16, usize)> {
     Some((host, port, off))
 }
 
-// ---------- HTTP proxy ----------
 async fn handle_http(
     mut stream: TcpStream,
     first: u8,
+    peer: SocketAddr,
     inbound_tag: &str,
     ctx: &Context,
 ) -> Result<(), BoxErr> {
@@ -249,12 +380,14 @@ async fn handle_http(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(&target, 443);
-        match dial(ctx, inbound_tag, &host, port).await {
-            Ok(remote) => {
+        let mut dst = Destination::new(&host, port, "tcp", inbound_tag);
+        dst.source_ip = Some(peer.ip());
+        dst.source_port = Some(peer.port());
+        match route_and_dial(ctx, &mut dst).await {
+            Ok(DialOutcome::Stream(remote)) => {
                 stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await?;
-                // any bytes after headers belong to the tunnel
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     let rest = &buf[pos + 4..];
                     if !rest.is_empty() {
@@ -265,6 +398,12 @@ async fn handle_http(
                 }
                 relay(stream, remote).await
             }
+            Ok(DialOutcome::HijackDns) => {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                serve_dns_tcp(stream, ctx).await
+            }
             Err(e) => {
                 let _ = stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -273,14 +412,20 @@ async fn handle_http(
             }
         }
     } else if target.starts_with("http://") {
-        // plain HTTP proxy: rewrite absolute URI to origin form
         let rest = &target["http://".len()..];
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
         let (host, port) = split_host_port(authority, 80);
-        let mut remote = dial(ctx, inbound_tag, &host, port).await?;
+        let mut dst = Destination::new(&host, port, "tcp", inbound_tag);
+        dst.source_ip = Some(peer.ip());
+        dst.source_port = Some(peer.port());
+        dst.protocol = Some("http".into());
+        let mut remote = match route_and_dial(ctx, &mut dst).await? {
+            DialOutcome::Stream(s) => s,
+            DialOutcome::HijackDns => return Err("hijack-dns on http proxy".into()),
+        };
         let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len() - 4);
         let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
         let mut lines = head.lines();
@@ -324,6 +469,420 @@ pub fn split_host_port(s: &str, default_port: u16) -> (String, u16) {
             port.parse().unwrap_or(default_port),
         ),
         _ => (s.to_string(), default_port),
+    }
+}
+
+// ---------- direct inbound ----------
+pub async fn serve_direct(
+    listen: &str,
+    port: u16,
+    tag: String,
+    override_host: Option<String>,
+    override_port: Option<u16>,
+    ctx: Arc<Context>,
+) -> Result<(), BoxErr> {
+    let listener = TcpListener::bind((listen, port))
+        .await
+        .map_err(|e| format!("direct inbound {tag} bind {listen}:{port}: {e}"))?;
+    eprintln!("[aero-core] direct inbound {tag} listening on {listen}:{port} (tcp+udp)");
+    let udp = UdpSocket::bind((listen, port)).await.ok();
+    if let Some(udp) = udp {
+        let ctx = ctx.clone();
+        let tag = tag.clone();
+        let oh = override_host.clone();
+        let listen_owned = listen.to_string();
+        tokio::spawn(async move {
+            let listen = listen_owned.as_str();
+            let mut buf = vec![0u8; 65535];
+            loop {
+                let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                    break;
+                };
+                let data = buf[..n].to_vec();
+                let host = oh.clone().unwrap_or_else(|| listen.to_string());
+                let dport = override_port.unwrap_or(port);
+                let mut dst = Destination::new(&host, dport, "udp", &tag);
+                dst.source_ip = Some(from.ip());
+                dst.source_port = Some(from.port());
+                let sniffed = crate::sniff::sniff_udp(&data);
+                dst.protocol = sniffed.protocol;
+                dst.domain = sniffed.domain;
+                match ctx.router.evaluate(&dst) {
+                    RouteAction::Reject => {}
+                    RouteAction::HijackDns => {
+                        if let Some(resp) =
+                            ctx.dns.handle(&data, &ctx.router, &ctx.outbounds).await
+                        {
+                            let _ = udp.send_to(&resp, from).await;
+                        }
+                    }
+                    RouteAction::Outbound(_) => {
+                        // forward directly and relay one response
+                        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+                            if sock.send_to(&data, (host.as_str(), dport)).await.is_ok() {
+                                let mut rbuf = vec![0u8; 65535];
+                                if let Ok(Ok((rn, _))) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    sock.recv_from(&mut rbuf),
+                                )
+                                .await
+                                {
+                                    let _ = udp.send_to(&rbuf[..rn], from).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let ctx = ctx.clone();
+        let tag = tag.clone();
+        let oh = override_host.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                handle_direct_tcp(stream, peer, &tag, oh, override_port, port, &ctx).await
+            {
+                eprintln!("[aero-core] connection error: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_direct_tcp(
+    stream: TcpStream,
+    peer: SocketAddr,
+    tag: &str,
+    override_host: Option<String>,
+    override_port: Option<u16>,
+    listen_port: u16,
+    ctx: &Context,
+) -> Result<(), BoxErr> {
+    let local = stream.local_addr()?;
+    let host = override_host.unwrap_or_else(|| local.ip().to_string());
+    let port = override_port.unwrap_or(listen_port);
+    let mut dst = Destination::new(&host, port, "tcp", tag);
+    dst.source_ip = Some(peer.ip());
+    dst.source_port = Some(peer.port());
+    sniff_into(&stream, ctx, &mut dst).await;
+    match route_and_dial(ctx, &mut dst).await? {
+        DialOutcome::Stream(remote) => relay(stream, remote).await,
+        DialOutcome::HijackDns => serve_dns_tcp(stream, ctx).await,
+    }
+}
+
+// ---------- tproxy inbound ----------
+#[cfg(unix)]
+fn set_transparent(fd: std::os::unix::io::RawFd, v6: bool) {
+    unsafe {
+        let one: libc::c_int = 1;
+        if v6 {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TRANSPARENT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        } else {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TRANSPARENT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+pub async fn serve_tproxy(
+    listen: &str,
+    port: u16,
+    tag: String,
+    ctx: Arc<Context>,
+) -> Result<(), BoxErr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let addr: SocketAddr = format!("{}:{}", if listen.contains(':') && !listen.starts_with('[') {
+            format!("[{listen}]")
+        } else {
+            listen.to_string()
+        }, port)
+        .parse()
+        .map_err(|e| format!("tproxy listen {listen}:{port}: {e}"))?;
+        let std_listener = std::net::TcpListener::bind(addr)
+            .map_err(|e| format!("tproxy inbound {tag} bind {addr}: {e}"))?;
+        set_transparent(std_listener.as_raw_fd(), addr.is_ipv6());
+        if addr.is_ipv6() {
+            set_transparent(std_listener.as_raw_fd(), false);
+        }
+        std_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std_listener)?;
+        eprintln!("[aero-core] tproxy inbound {tag} listening on {addr} (tcp+udp)");
+        // UDP side
+        {
+            let ctx = ctx.clone();
+            let tag = tag.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serve_tproxy_udp(addr, &tag, ctx).await {
+                    eprintln!("[aero-core] tproxy udp {tag}: {e}");
+                }
+            });
+        }
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let ctx = ctx.clone();
+            let tag = tag.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle_tproxy_tcp(stream, peer, &tag, &ctx).await {
+                    eprintln!("[aero-core] connection error: {e}");
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (listen, port, tag, ctx);
+        Err("tproxy inbound requires unix".into())
+    }
+}
+
+async fn handle_tproxy_tcp(
+    stream: TcpStream,
+    peer: SocketAddr,
+    tag: &str,
+    ctx: &Context,
+) -> Result<(), BoxErr> {
+    let local = stream.local_addr()?;
+    let mut dst = Destination::new(&local.ip().to_string(), local.port(), "tcp", tag);
+    dst.source_ip = Some(peer.ip());
+    dst.source_port = Some(peer.port());
+    sniff_into(&stream, ctx, &mut dst).await;
+    match route_and_dial(ctx, &mut dst).await? {
+        DialOutcome::Stream(remote) => relay(stream, remote).await,
+        DialOutcome::HijackDns => serve_dns_tcp(stream, ctx).await,
+    }
+}
+
+#[cfg(unix)]
+async fn serve_tproxy_udp(
+    addr: SocketAddr,
+    tag: &str,
+    ctx: Arc<Context>,
+) -> Result<(), BoxErr> {
+    use std::os::unix::io::AsRawFd;
+    let std_sock = std::net::UdpSocket::bind(addr)
+        .map_err(|e| format!("tproxy udp bind {addr}: {e}"))?;
+    let fd = std_sock.as_raw_fd();
+    set_transparent(fd, addr.is_ipv6());
+    if addr.is_ipv6() {
+        set_transparent(fd, false);
+    }
+    unsafe {
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_RECVORIGDSTADDR,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_RECVORIGDSTADDR,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    std_sock.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(std_sock)?;
+    loop {
+        socket.readable().await?;
+        let (data, from, orig_dst) = match recvmsg_origdst(socket.as_raw_fd()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let ctx = ctx.clone();
+        let tag = tag.to_string();
+        tokio::spawn(async move {
+            handle_tproxy_udp_packet(data, from, orig_dst, &tag, &ctx).await;
+        });
+    }
+}
+
+#[cfg(unix)]
+fn recvmsg_origdst(fd: std::os::unix::io::RawFd) -> Option<(Vec<u8>, SocketAddr, SocketAddr)> {
+    unsafe {
+        let mut buf = vec![0u8; 65535];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let mut src: libc::sockaddr_storage = std::mem::zeroed();
+        let mut control = [0u8; 256];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_name = &mut src as *mut _ as *mut libc::c_void;
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = control.len();
+        let n = libc::recvmsg(fd, &mut msg, 0);
+        if n < 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        let from = sockaddr_to_socketaddr(&src)?;
+        let mut orig_dst = None;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let level = (*cmsg).cmsg_level;
+            let ty = (*cmsg).cmsg_type;
+            if (level == libc::IPPROTO_IP && ty == libc::IP_ORIGDSTADDR)
+                || (level == libc::IPPROTO_IPV6 && ty == libc::IPV6_ORIGDSTADDR)
+            {
+                let data = libc::CMSG_DATA(cmsg) as *const libc::sockaddr_storage;
+                orig_dst = sockaddr_to_socketaddr(&*data);
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        Some((buf, from, orig_dst?))
+    }
+}
+
+#[cfg(unix)]
+fn sockaddr_to_socketaddr(sa: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    unsafe {
+        match sa.ss_family as i32 {
+            libc::AF_INET => {
+                let sin = &*(sa as *const _ as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                Some(SocketAddr::new(IpAddr::V4(ip), u16::from_be(sin.sin_port)))
+            }
+            libc::AF_INET6 => {
+                let sin6 = &*(sa as *const _ as *const libc::sockaddr_in6);
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                Some(SocketAddr::new(IpAddr::V6(ip), u16::from_be(sin6.sin6_port)))
+            }
+            _ => None,
+        }
+    }
+}
+
+async fn handle_tproxy_udp_packet(
+    data: Vec<u8>,
+    from: SocketAddr,
+    orig_dst: SocketAddr,
+    tag: &str,
+    ctx: &Context,
+) {
+    let mut dst = Destination::new(&orig_dst.ip().to_string(), orig_dst.port(), "udp", tag);
+    dst.source_ip = Some(from.ip());
+    dst.source_port = Some(from.port());
+    let sniffed = crate::sniff::sniff_udp(&data);
+    dst.protocol = sniffed.protocol;
+    dst.domain = sniffed.domain;
+    match ctx.router.evaluate(&dst) {
+        RouteAction::Reject => {}
+        RouteAction::HijackDns => {
+            if let Some(resp) = ctx.dns.handle(&data, &ctx.router, &ctx.outbounds).await {
+                send_spoofed(orig_dst, from, &resp);
+            }
+        }
+        RouteAction::Outbound(tag) => {
+            let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
+            let is_direct = ctx
+                .outbounds
+                .get(&concrete)
+                .map(|o| o.kind == "direct")
+                .unwrap_or(false);
+            if !is_direct {
+                eprintln!("[aero-core] udp via outbound {concrete} not implemented, dropping");
+                return;
+            }
+            // direct forward, reply spoofed from original destination
+            let bind = if orig_dst.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            if let Ok(sock) = UdpSocket::bind(bind).await {
+                if sock.send_to(&data, orig_dst).await.is_ok() {
+                    let mut rbuf = vec![0u8; 65535];
+                    if let Ok(Ok((rn, _))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.recv_from(&mut rbuf),
+                    )
+                    .await
+                    {
+                        send_spoofed(orig_dst, from, &rbuf[..rn]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Send UDP reply with source = original destination (transparent bind).
+fn send_spoofed(src: SocketAddr, dst: SocketAddr, data: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let Ok(sock) = std::net::UdpSocket::bind(src) {
+            set_transparent(sock.as_raw_fd(), src.is_ipv6());
+            let _ = sock.send_to(data, dst);
+            return;
+        }
+        // bind may fail without transparent set first: create via libc
+        unsafe {
+            let domain = if src.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+            let fd = libc::socket(domain, libc::SOCK_DGRAM, 0);
+            if fd < 0 {
+                return;
+            }
+            set_transparent(fd, src.is_ipv6());
+            let (sa, len) = socketaddr_to_sockaddr(src);
+            if libc::bind(fd, &sa as *const _ as *const libc::sockaddr, len) == 0 {
+                let (da, dlen) = socketaddr_to_sockaddr(dst);
+                libc::sendto(
+                    fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                    0,
+                    &da as *const _ as *const libc::sockaddr,
+                    dlen,
+                );
+            }
+            libc::close(fd);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst, data);
+    }
+}
+
+#[cfg(unix)]
+fn socketaddr_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    unsafe {
+        let mut sa: libc::sockaddr_storage = std::mem::zeroed();
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sin = &mut *(&mut sa as *mut _ as *mut libc::sockaddr_in);
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+                (sa, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+            }
+            SocketAddr::V6(v6) => {
+                let sin6 = &mut *(&mut sa as *mut _ as *mut libc::sockaddr_in6);
+                sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin6.sin6_port = v6.port().to_be();
+                sin6.sin6_addr.s6_addr = v6.ip().octets();
+                (sa, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+            }
+        }
     }
 }
 
