@@ -66,6 +66,7 @@ dependencies = [
  "rand_core 0.6.4",
  "sha2",
  "smoltcp",
+ "socket2",
  "tokio",
  "x25519-dalek",
 ]

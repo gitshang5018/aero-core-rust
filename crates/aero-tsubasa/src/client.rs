@@ -600,6 +600,19 @@ impl WireSocket {
             }
         }
     }
+    fn try_recv_from(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        match self {
+            WireSocket::Udp(udp) => udp.try_recv_from(buf).ok(),
+            #[cfg(test)]
+            WireSocket::Memory { rx, peer, .. } => {
+                let mut rx = rx.try_lock().ok()?;
+                let datagram = rx.try_recv().ok()?;
+                let len = datagram.len().min(buf.len());
+                buf[..len].copy_from_slice(&datagram[..len]);
+                Some((len, *peer))
+            }
+        }
+    }
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         match self {
             WireSocket::Udp(udp) => udp.recv_from(buf).await,
@@ -778,6 +791,18 @@ impl Task {
                     if let Some((len, from)) = received {
                         let datagram = buf[..len].to_vec();
                         self.handle_datagram(&datagram, from).await;
+                        // Batch-drain queued datagrams: one packet
+                        // per loop iteration capped downloads at
+                        // ~200KB/s regardless of window size.
+                        for _ in 0..512 {
+                            match self.try_recv_datagram(&mut buf) {
+                                Some((len, from)) => {
+                                    let datagram = buf[..len].to_vec();
+                                    self.handle_datagram(&datagram, from).await;
+                                }
+                                None => break,
+                            }
+                        }
                     }
                 }
                 _ = tokio::time::sleep(timeout) => {}
@@ -797,6 +822,15 @@ impl Task {
             timeout = timeout.min(d.max(Duration::from_millis(1)));
         }
         timeout
+    }
+
+    fn try_recv_datagram(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        let udp = match (&self.session, &self.handshake) {
+            (Some(s), _) => &s.udp,
+            (None, Some(h)) => &h.udp,
+            (None, None) => return None,
+        };
+        udp.try_recv_from(buf)
     }
 
     async fn recv_datagram(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
@@ -1008,7 +1042,7 @@ impl Task {
                     s.highest_counter,
                     s.recv_packets,
                     s.recv_bytes,
-                    s.highest_recv_at.duration_since(s.started).as_micros() as u64,
+                    unix_micros().saturating_sub(now.duration_since(s.highest_recv_at).as_micros() as u64),
                     now.duration_since(s.highest_recv_at).as_micros() as u32,
                 )
             };
@@ -1114,7 +1148,22 @@ impl Task {
             self.send_handshake_init().await;
             return;
         }
-        let udp = match UdpSocket::bind(bind).await {
+        // Large socket buffers: the default 256KiB receive buffer
+        // drops bursts at multi-MB/s and the inner TCP collapses.
+        let bind_result = (|| -> std::io::Result<UdpSocket> {
+            let domain = if bind.is_ipv6() {
+                socket2::Domain::IPV6
+            } else {
+                socket2::Domain::IPV4
+            };
+            let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+            let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+            sock.set_nonblocking(true)?;
+            sock.bind(&bind.into())?;
+            UdpSocket::from_std(sock.into())
+        })();
+        let udp = match bind_result {
             Ok(u) => WireSocket::Udp(u),
             Err(e) => {
                 self.fail_pending_dials(&format!("tsubasa: bind UDP socket: {e}"));
@@ -1334,7 +1383,7 @@ impl Task {
                     s.highest_counter,
                     s.recv_packets,
                     s.recv_bytes,
-                    s.highest_recv_at.duration_since(s.started).as_micros() as u64,
+                    unix_micros().saturating_sub(now.duration_since(s.highest_recv_at).as_micros() as u64),
                     now.duration_since(s.highest_recv_at).as_micros() as u32,
                 )
             };
@@ -1389,6 +1438,7 @@ impl Task {
                                     field.value[4],
                                     field.value[5],
                                 ]);
+                                eprintln!("[aero-tsubasa] peer reports wanted every {micros}us");
                                 s.report_interval = if micros == 0 {
                                     None
                                 } else {
@@ -2069,6 +2119,13 @@ fn parse_udp_packet(packet: &[u8]) -> Option<(SocketAddrV4, u16, Vec<u8>)> {
         dst_port,
         udp[8..len].to_vec(),
     ))
+}
+
+fn unix_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 fn unix_seconds() -> u64 {
