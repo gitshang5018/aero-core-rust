@@ -3,6 +3,7 @@ mod protocol;
 mod protocol_vmess;
 mod stream;
 mod tls;
+mod tls_reality;
 mod transport;
 mod transport_xhttp;
 mod config;
@@ -40,7 +41,7 @@ async fn run() -> Result<(), BoxErr> {
     match cmd {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
-            println!("aero-features: mixed,selector,urltest,clash-api,vless,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade");
+            println!("aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision");
             Ok(())
         }
         "check" | "run" => {

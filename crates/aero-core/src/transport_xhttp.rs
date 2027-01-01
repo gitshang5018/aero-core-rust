@@ -51,16 +51,19 @@ pub async fn connect(
     fallback_host: &str,
     alpn: Option<&str>,
     redial: Option<Redial>,
+    reality: bool,
 ) -> Result<BoxStream, BoxErr> {
     let host = opts.effective_host(fallback_host);
     let mode = match opts.mode.as_deref().unwrap_or("auto") {
+        // Xray auto semantics: Reality -> stream-one, otherwise packet-up.
+        "auto" if reality => "stream-up",
         "auto" | "packet-up" => "packet-up",
         "stream-up" => "stream-up",
         "stream-one" => "stream-one",
         other => return Err(format!("unsupported xhttp mode: {other}").into()),
     };
     let session = session_id();
-    let use_h2 = alpn == Some("h2");
+    let use_h2 = alpn == Some("h2") || reality; // reality EE carries no ALPN; server is h2
     match (mode, use_h2) {
         ("packet-up", true) => packet_up_h2(stream, opts, &host, &session).await,
         ("packet-up", false) => {

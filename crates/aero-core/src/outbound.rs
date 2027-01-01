@@ -136,7 +136,7 @@ impl Outbounds {
     async fn dial_server_stream(
         self: &Arc<Self>,
         o: &Outbound,
-    ) -> Result<(BoxStream, Option<String>), BoxErr> {
+    ) -> Result<(BoxStream, Option<String>, Option<Arc<std::sync::atomic::AtomicBool>>), BoxErr> {
         let server = o
             .server
             .clone()
@@ -177,7 +177,7 @@ impl Outbounds {
             .server_name
             .clone()
             .unwrap_or_else(|| server.clone());
-        let (stream, alpn) = self.dial_server_stream(o).await?;
+        let (stream, alpn, direct_flag) = self.dial_server_stream(o).await?;
         let redial: Option<crate::stream::Redial> =
             if transport.kind.as_deref() == Some("xhttp") {
                 let this = self.clone();
@@ -186,7 +186,7 @@ impl Outbounds {
                     let this = this.clone();
                     let node = node.clone();
                     Box::pin(async move {
-                        let (s, _) = this.dial_server_stream(&node).await?;
+                        let (s, _, _) = this.dial_server_stream(&node).await?;
                         Ok(s)
                     })
                 }))
@@ -208,9 +208,10 @@ impl Outbounds {
             early,
             alpn.as_deref(),
             redial,
+            tls_opts.reality,
         )
         .await?;
-        crate::protocol::handshake(stream, o, host, port, header_sent).await
+        crate::protocol::handshake(stream, o, host, port, header_sent, direct_flag).await
     }
 }
 

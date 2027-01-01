@@ -33,9 +33,10 @@ pub async fn handshake(
     host: &str,
     port: u16,
     header_sent: bool,
+    direct_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<BoxStream, BoxErr> {
     match o.kind.as_str() {
-        "vless" => vless(stream, o, host, port, header_sent).await,
+        "vless" => vless(stream, o, host, port, header_sent, direct_flag).await,
         "trojan" => trojan(stream, o, host, port, header_sent).await,
         "shadowsocks" => shadowsocks(stream, o, host, port).await,
         "socks" => socks(stream, o, host, port).await,
@@ -49,19 +50,23 @@ pub async fn handshake(
 }
 
 fn vless_header(o: &Outbound, host: &str, port: u16) -> Result<Vec<u8>, BoxErr> {
-    if let Some(flow) = extra_str(o, "flow") {
-        if !flow.is_empty() {
-            return Err(format!(
-                "vless flow {flow} (vision) not implemented yet (phase 2 batch 3)"
-            )
-            .into());
-        }
+    let flow = extra_str(o, "flow").unwrap_or("");
+    if !flow.is_empty() && flow != "xtls-rprx-vision" {
+        return Err(format!("unsupported vless flow {flow}").into());
     }
     let uuid = parse_uuid(extra_str(o, "uuid").ok_or("vless outbound missing uuid")?)?;
     let mut req = Vec::with_capacity(64);
     req.push(0); // version
     req.extend_from_slice(&uuid);
-    req.push(0); // addon length
+    if flow.is_empty() {
+        req.push(0); // addon length
+    } else {
+        // addon protobuf: field 1 (flow) as length-delimited string
+        let mut addon = vec![0x0a, flow.len() as u8];
+        addon.extend_from_slice(flow.as_bytes());
+        req.push(addon.len() as u8);
+        req.extend_from_slice(&addon);
+    }
     req.push(1); // command TCP
     // vless wants port before address, address types 1/2/3
     let addr = encode_addr_vless(host, port);
@@ -76,16 +81,23 @@ async fn vless(
     host: &str,
     port: u16,
     header_sent: bool,
+    direct_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<BoxStream, BoxErr> {
     if !header_sent {
         stream.write_all(&vless_header(o, host, port)?).await?;
+        stream.flush().await?;
     }
-    // response header: version(1) + addon_len(1) + addon, read lazily
-    Ok(boxed(SkipHeaderStream {
+    let skipped = boxed(SkipHeaderStream {
         inner: stream,
         state: SkipState::Version,
         buf: VecDeque::new(),
-    }))
+    });
+    if extra_str(o, "flow") == Some("xtls-rprx-vision") {
+        let uuid = parse_uuid(extra_str(o, "uuid").ok_or("vless outbound missing uuid")?)?;
+        Ok(boxed(VisionStream::new(skipped, uuid, direct_flag)))
+    } else {
+        Ok(skipped)
+    }
 }
 
 enum SkipState {
@@ -709,6 +721,198 @@ async fn shadowsocks(
             let data = std::mem::take(&mut ss.write_buf);
             ss.inner.write_all(&data).await?;
             Ok(boxed(ss))
+        }
+    }
+}
+
+// ---------------- XTLS Vision padding ----------------
+// Block: command(1) || content_len(2 BE) || padding_len(2 BE) ||
+// content || padding. Commands: 0 continue, 1 end padding, 2 direct.
+struct VisionStream {
+    inner: BoxStream,
+    direct_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    uuid: [u8; 16],
+    wrote_uuid: bool,
+    read_uuid: bool,
+    write_done: bool,
+    write_total: usize,
+    write_buf: Vec<u8>,
+    pending: Vec<u8>,
+    read_raw: VecDeque<u8>,
+    plain: VecDeque<u8>,
+    read_done: bool,
+    eof: bool,
+}
+
+impl VisionStream {
+    fn new(
+        inner: BoxStream,
+        uuid: [u8; 16],
+        direct_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        VisionStream {
+            inner,
+            direct_flag,
+            uuid,
+            wrote_uuid: false,
+            read_uuid: false,
+            write_done: false,
+            write_total: 0,
+            write_buf: Vec::new(),
+            pending: Vec::new(),
+            read_raw: VecDeque::new(),
+            plain: VecDeque::new(),
+            read_done: false,
+            eof: false,
+        }
+    }
+    fn decode(&mut self) -> io::Result<bool> {
+        if self.read_done {
+            if self.read_raw.is_empty() {
+                return Ok(false);
+            }
+            self.plain.extend(self.read_raw.drain(..));
+            return Ok(true);
+        }
+        if !self.read_uuid {
+            if self.read_raw.len() < 16 {
+                return Ok(false);
+            }
+            if self.read_raw.iter().take(16).eq(self.uuid.iter()) {
+                self.read_raw.drain(..16);
+            }
+            self.read_uuid = true;
+        }
+        if self.read_raw.len() < 5 {
+            return Ok(false);
+        }
+        let cmd = self.read_raw[0];
+        let content_len =
+            u16::from_be_bytes([self.read_raw[1], self.read_raw[2]]) as usize;
+        let pad_len = u16::from_be_bytes([self.read_raw[3], self.read_raw[4]]) as usize;
+        if self.read_raw.len() < 5 + content_len + pad_len {
+            return Ok(false);
+        }
+        self.read_raw.drain(..5);
+        let content: Vec<u8> = self.read_raw.drain(..content_len).collect();
+        self.read_raw.drain(..pad_len);
+        self.plain.extend(content);
+        if cmd == 1 || cmd == 2 {
+            self.read_done = true;
+        }
+        if cmd == 2 {
+            // Direct splice: peer now sends raw inner-TLS records.
+            if let Some(flag) = &self.direct_flag {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl AsyncRead for VisionStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.plain.is_empty() {
+                let n = buf.remaining().min(self.plain.len());
+                let data: Vec<u8> = self.plain.drain(..n).collect();
+                buf.put_slice(&data);
+                return Poll::Ready(Ok(()));
+            }
+            if self.eof {
+                return Poll::Ready(Ok(()));
+            }
+            match self.decode() {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+            let mut tmp = [0u8; 16384];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    if rb.filled().is_empty() {
+                        self.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.read_raw.extend(rb.filled().iter().copied());
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for VisionStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskCtx<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.write_buf.len() > 256 * 1024 {
+            return Poll::Pending;
+        }
+        self.write_buf.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        if !self.write_buf.is_empty() {
+            let data = std::mem::take(&mut self.write_buf);
+            if self.write_done {
+                self.pending.extend_from_slice(&data);
+            } else {
+                // Pad early packets; end padding once enough content sent.
+                let mut out = Vec::new();
+                if !self.wrote_uuid {
+                    out.extend_from_slice(&self.uuid);
+                    self.wrote_uuid = true;
+                }
+                for chunk in data.chunks(8192) {
+                    self.write_total += chunk.len();
+                    let end = true; // end padding immediately: avoids XTLS direct splice, plain TLS framing throughout
+                    let pad_len = if end {
+                        0
+                    } else {
+                        64 + (random_bytes(1)[0] as usize % 256)
+                    };
+                    out.push(if end { 1 } else { 0 });
+                    out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&(pad_len as u16).to_be_bytes());
+                    out.extend_from_slice(chunk);
+                    out.extend_from_slice(&random_bytes(pad_len));
+                    if end {
+                        self.write_done = true;
+                    }
+                }
+                self.pending.extend_from_slice(&out);
+            }
+        }
+        while !self.pending.is_empty() {
+            let data = self.pending.clone();
+            match Pin::new(&mut self.inner).poll_write(cx, &data) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vision write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pending.drain(..n);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
         }
     }
 }

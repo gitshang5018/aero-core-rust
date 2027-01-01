@@ -82,6 +82,7 @@ pub async fn wrap(
     early_data: Option<&[u8]>,
     alpn: Option<&str>,
     redial: Option<crate::stream::Redial>,
+    reality: bool,
 ) -> Result<BoxStream, BoxErr> {
     match opts.kind.as_deref() {
         None | Some("") => Ok(stream),
@@ -95,7 +96,7 @@ pub async fn wrap(
             h2_connect(stream, &opts.effective_host(fallback_host), &opts.path, false).await
         }
         Some("xhttp") => {
-            crate::transport_xhttp::connect(stream, opts, fallback_host, alpn, redial).await
+            crate::transport_xhttp::connect(stream, opts, fallback_host, alpn, redial, reality).await
         }
         Some(other) => Err(format!("unsupported transport type: {other}").into()),
     }
@@ -464,7 +465,16 @@ impl AsyncWrite for PrefixStream {
 
 pub struct H2Stream {
     send: h2::SendStream<Bytes>,
-    recv: h2::RecvStream,
+    recv: Option<h2::RecvStream>,
+    response: Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<http::Response<h2::RecvStream>, h2::Error>,
+                    > + Send,
+            >,
+        >,
+    >,
     read_buf: Bytes,
     grpc: bool,
     /// decoded grpc payload waiting to be read
@@ -500,15 +510,13 @@ pub async fn h2_connect(
     let (response, send) = send_request
         .send_request(request, false)
         .map_err(|e| format!("h2 send_request: {e}"))?;
-    let response = response
-        .await
-        .map_err(|e| format!("h2 response: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("h2 transport HTTP {}", response.status()).into());
-    }
+    // Do not await response headers here: gun-lite servers may wait for
+    // the first data frame (carrying the protocol header) before
+    // responding, which would deadlock.
     Ok(boxed(H2Stream {
         send,
-        recv: response.into_body(),
+        recv: None,
+        response: Some(Box::pin(response)),
         read_buf: Bytes::new(),
         grpc,
         plain_buf: VecDeque::new(),
@@ -601,9 +609,27 @@ impl AsyncRead for H2Stream {
                 self.read_buf = self.read_buf.slice(n..);
                 return Poll::Ready(Ok(()));
             }
-            match self.recv.poll_data(cx) {
+            if self.recv.is_none() {
+                match self.response.as_mut().unwrap().as_mut().poll(cx) {
+                    std::task::Poll::Ready(Ok(resp)) => {
+                        if !resp.status().is_success() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                format!("h2 transport HTTP {}", resp.status()),
+                            )));
+                        }
+                        self.recv = Some(resp.into_body());
+                        self.response = None;
+                    }
+                    std::task::Poll::Ready(Err(e)) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                    }
+                    std::task::Poll::Pending => return Poll::Pending,
+                }
+            }
+            match self.recv.as_mut().unwrap().poll_data(cx) {
                 Poll::Ready(Some(Ok(data))) => {
-                    let _ = self.recv.flow_control().release_capacity(data.len());
+                    let _ = self.recv.as_mut().unwrap().flow_control().release_capacity(data.len());
                     if self.grpc {
                         let mut raw: VecDeque<u8> =
                             std::mem::take(&mut self.plain_buf);

@@ -1,13 +1,13 @@
-//! TLS client (rustls + ring). SNI / ALPN / insecure from the outbound's
-//! `tls` object. uTLS fingerprinting and Reality need the boring backend
-//! (phase 2 batch 3); until then utls is ignored with a one-time warning
-//! and reality fails loudly.
+//! TLS client (rustls + ring) plus hand-written Reality TLS 1.3
+//! (tls_reality). SNI / ALPN / insecure from the outbound's `tls`
+//! object. uTLS fingerprinting is ignored with a one-time warning.
 use crate::config::{BoxErr, Outbound};
 use crate::stream::{boxed, BoxStream};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Once};
 
 pub struct TlsOptions {
@@ -16,6 +16,8 @@ pub struct TlsOptions {
     pub insecure: bool,
     pub alpn: Vec<String>,
     pub reality: bool,
+    pub reality_public_key: Option<String>,
+    pub reality_short_id: Option<String>,
     pub utls: bool,
 }
 
@@ -35,6 +37,14 @@ impl TlsOptions {
                 .and_then(|r| r.get("enabled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            reality_public_key: get("reality")
+                .and_then(|r| r.get("public_key"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            reality_short_id: get("reality")
+                .and_then(|r| r.get("short_id"))
+                .and_then(Value::as_str)
+                .map(String::from),
             utls: get("utls")
                 .and_then(|r| r.get("enabled"))
                 .and_then(Value::as_bool)
@@ -104,17 +114,43 @@ pub async fn wrap(
     opts: &TlsOptions,
     server_host: &str,
     default_alpn: &[&str],
-) -> Result<(BoxStream, Option<String>), BoxErr> {
+) -> Result<(BoxStream, Option<String>, Option<Arc<AtomicBool>>), BoxErr> {
     if opts.reality {
-        return Err("reality outbound not implemented yet (phase 2 batch 3)".into());
+        let alpn: Vec<String> = if opts.alpn.is_empty() {
+            if default_alpn.is_empty() {
+                vec!["h2".to_string(), "http/1.1".to_string()]
+            } else {
+                default_alpn.iter().map(|s| s.to_string()).collect()
+            }
+        } else {
+            opts.alpn.clone()
+        };
+        let sni = opts
+            .server_name
+            .clone()
+            .unwrap_or_else(|| server_host.to_string());
+        let pk_b64 = opts
+            .reality_public_key
+            .clone()
+            .ok_or("reality outbound missing public_key")?;
+        let public_key = base64_decode(&pk_b64)
+            .ok_or("reality public_key is not valid base64")?;
+        let short_id = opts
+            .reality_short_id
+            .as_deref()
+            .map(|h| hex_decode(h).unwrap_or_default())
+            .unwrap_or_default();
+        let params = crate::tls_reality::RealityParams { public_key, short_id };
+        let (s, a, flag) = crate::tls_reality::connect(stream, &sni, &alpn, &params).await?;
+        return Ok((s, a, Some(flag)));
     }
     if !opts.enabled {
-        return Ok((stream, None));
+        return Ok((stream, None, None));
     }
     if opts.utls {
         static WARN: Once = Once::new();
         WARN.call_once(|| {
-            eprintln!("[aero-core] warning: utls fingerprint ignored (rustls backend), reality nodes need boring backend");
+            eprintln!("[aero-core] warning: utls fingerprint ignored (rustls backend)");
         });
     }
     let alpn: Vec<String> = if opts.alpn.is_empty() {
@@ -139,5 +175,44 @@ pub async fn wrap(
         .1
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).into_owned());
-    Ok((boxed(tls), negotiated))
+    Ok((boxed(tls), negotiated, None))
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for c in s.trim_end_matches('=').chars() {
+        let v = match c {
+            'A'..='Z' => c as u8 - b'A',
+            'a'..='z' => c as u8 - b'a' + 26,
+            '0'..='9' => c as u8 - b'0' + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, v) in chunk.iter().enumerate() {
+            n |= (*v as u32) << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
