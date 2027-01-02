@@ -594,6 +594,17 @@ pub fn encode_fec_repair_frame(
     out
 }
 
+/// NACK (5.5): `n u8 | n × (generation u32 | have u16 | try u8)`.
+pub fn encode_nack_frame(entries: &[(u32, u16, u8)]) -> Vec<u8> {
+    let mut out = vec![frame_type::NACK, entries.len().min(255) as u8];
+    for (generation, have, try_count) in entries.iter().take(255) {
+        out.extend_from_slice(&generation.to_be_bytes());
+        out.extend_from_slice(&have.to_be_bytes());
+        out.push(*try_count);
+    }
+    out
+}
+
 pub fn encode_keepalive_frame(ask_report: bool) -> Vec<u8> {
     vec![frame_type::KEEPALIVE | if ask_report { 0x40 } else { 0 }]
 }

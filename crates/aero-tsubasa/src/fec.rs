@@ -8,6 +8,7 @@
 //! kept so NACKs can be answered with fresh-seed repairs.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// GF(256) with polynomial x^8+x^4+x^3+x^2+1 (0x11D).
 pub fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -67,6 +68,9 @@ struct Generation {
     /// (seed, coded[e])
     repairs: Vec<(u32, Vec<u8>)>,
     delivered: bool,
+    first_seen: Instant,
+    nack_try: u8,
+    last_nack: Option<Instant>,
 }
 
 /// Reassembles generations; yields inner frames that were recovered
@@ -110,6 +114,9 @@ impl FecDecoder {
                     sources: HashMap::new(),
                     repairs: Vec::new(),
                     delivered: false,
+                    first_seen: Instant::now(),
+                    nack_try: 0,
+                    last_nack: None,
                 },
             );
         }
@@ -144,6 +151,48 @@ impl FecDecoder {
             g.repairs.push((seed, coded));
         }
         self.try_recover(generation)
+    }
+
+    /// Generations still short of symbols after a grace period, as
+    /// NACK entries (5.5): the peer answers with fresh-seed repairs.
+    /// Without this, loss past the declared repairs reaches TCP and
+    /// collapses its window on a lossy path. Each generation is
+    /// asked at most 4 times, 400ms apart; `try` counts up so a
+    /// duplicated request is answered once.
+    pub fn nack_entries(&mut self, now: Instant) -> Vec<(u32, u16, u8)> {
+        let mut out = Vec::new();
+        for id in self.order.clone() {
+            let Some(g) = self.generations.get_mut(&id) else {
+                continue;
+            };
+            if g.delivered || g.nack_try >= 4 {
+                continue;
+            }
+            let have = g.sources.len() + g.repairs.len();
+            let short = match g.k {
+                Some(k) => have < k,
+                // No repair seen yet: k unknown, but a generation
+                // with missing sources cannot be told from a whole
+                // one; only ask once it is clearly old.
+                None => now.duration_since(g.first_seen) > Duration::from_millis(600),
+            };
+            if !short || now.duration_since(g.first_seen) < Duration::from_millis(150) {
+                continue;
+            }
+            if g.last_nack
+                .map(|t| now.duration_since(t) < Duration::from_millis(400))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            g.nack_try += 1;
+            g.last_nack = Some(now);
+            out.push((id, have.min(u16::MAX as usize) as u16, g.nack_try));
+            if out.len() >= 32 {
+                break;
+            }
+        }
+        out
     }
 
     fn try_recover(&mut self, generation: u32) -> Vec<Vec<u8>> {
@@ -531,5 +580,39 @@ mod tests {
         assert!(enc.answer_nack(0, 1, 1).is_empty());
         assert_eq!(enc.answer_nack(0, 2, 2).len(), 1);
         assert!(enc.answer_nack(999, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn decoder_nacks_incomplete_generation() {
+        let mut enc = FecEncoder::new();
+        let mut dec = FecDecoder::new();
+        let frames: Vec<Vec<u8>> = (0..4).map(|i| vec![i as u8; 40]).collect();
+        for f in &frames {
+            enc.push(f.clone(), 1);
+        }
+        let repairs = enc.flush(1);
+        // Two sources and the one repair arrive: 3 of 4, still short.
+        dec.add_source(0, 0, frames[0].clone());
+        dec.add_source(0, 1, frames[1].clone());
+        for r in &repairs {
+            dec.add_repair(r.generation, r.k, r.e, r.seed, r.coded.clone());
+        }
+        let t0 = Instant::now();
+        assert!(dec.nack_entries(t0).is_empty(), "grace period first");
+        let entries = dec.nack_entries(t0 + Duration::from_millis(200));
+        assert_eq!(entries, vec![(0, 3, 1)]);
+        assert!(
+            dec.nack_entries(t0 + Duration::from_millis(300)).is_empty(),
+            "rate limited"
+        );
+        // The peer answers the NACK; the missing source recovers.
+        let extra = enc.answer_nack(0, 3, 1);
+        assert_eq!(extra.len(), 1);
+        let mut got = Vec::new();
+        for r in extra {
+            got.extend(dec.add_repair(r.generation, r.k, r.e, r.seed, r.coded));
+        }
+        assert_eq!(got.len(), 2);
+        assert!(dec.nack_entries(t0 + Duration::from_secs(2)).is_empty());
     }
 }

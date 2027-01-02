@@ -1049,6 +1049,16 @@ impl Task {
             self.session.as_mut().unwrap().pending_fields.push(report);
             self.send_frame(&[wire::frame_type::NONE], &[], 0).await;
         }
+        // NACK incomplete FEC generations (5.5) so the peer sends
+        // fresh-seed repairs instead of TCP eating the loss.
+        let nack_entries = match &mut self.session {
+            Some(s) => s.fec.nack_entries(now),
+            None => Vec::new(),
+        };
+        if !nack_entries.is_empty() {
+            let frame = wire::encode_nack_frame(&nack_entries);
+            self.send_frame(&frame, &[], 0).await;
+        }
         // Start a handshake when there is work and no session.
         if self.session.is_none()
             && self.handshake.is_none()
@@ -1319,7 +1329,11 @@ impl Task {
         sizes.extend_from_slice(&0u16.to_be_bytes()); // high
         sizes.extend_from_slice(&(MAX_WIRE as u16).to_be_bytes()); // largest
         let mut repairs = Vec::new();
-        repairs.extend_from_slice(&2u16.to_be_bytes()); // repairs wanted per generation
+        // 6 repairs per 16-source generation: the router path loses
+        // 20-30% in bad spells, and 2 repairs left the rest to TCP,
+        // whose window collapsed to ~2 segments (~200KB/s). NACKs
+        // (timers) ask for more when even 6 fall short.
+        repairs.extend_from_slice(&6u16.to_be_bytes()); // repairs wanted per generation
         repairs.extend_from_slice(&0u16.to_be_bytes()); // loss
         repairs.push(0x01); // flags: answers NACKs
         vec![
