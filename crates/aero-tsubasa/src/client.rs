@@ -1529,7 +1529,6 @@ impl Task {
                                     field.value[4],
                                     field.value[5],
                                 ]);
-                                eprintln!("[aero-tsubasa] peer reports wanted every {micros}us");
                                 s.report_interval = if micros == 0 {
                                     None
                                 } else {
@@ -1539,11 +1538,6 @@ impl Task {
                             if tag == field_tag::REPAIRS && field.value.len() >= 7 {
                                 let wanted =
                                     u16::from_be_bytes([field.value[2], field.value[3]]) as usize;
-                                if wanted != s.peer_repairs_wanted {
-                                    eprintln!(
-                                        "[aero-tsubasa] peer wants {wanted} FEC repairs/generation"
-                                    );
-                                }
                                 s.peer_repairs_wanted = wanted;
                             }
                             if tag == field_tag::SIZES && field.value.len() >= 8 {
