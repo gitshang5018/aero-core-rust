@@ -11,7 +11,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -514,6 +514,14 @@ const SESSION_DEAD_AFTER: Duration = Duration::from_secs(50);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const FEC_FLUSH_AFTER: Duration = Duration::from_millis(100);
+/// How long an out-of-order gap may hold later packets before the
+/// gap is skipped and delivery resumes. FEC repairs ride the same
+/// burst as their sources, so most gaps fill in milliseconds; a
+/// NACK round trip on a 300-600ms path needs the longer end.
+/// Delivering across the gap instead triggers dupACKs and the
+/// sender cuts its window before the repair can arrive.
+const REORDER_DEADLINE: Duration = Duration::from_millis(60);
+const REORDER_MAX_BUFFERED: usize = 4096;
 
 struct VirtDevice {
     rx: VecDeque<Vec<u8>>,
@@ -652,6 +660,11 @@ struct Session {
     frags: HashMap<u16, FragState>,
     seen_seqs: HashSet<u32>,
     max_seq: Option<u32>,
+    /// In-order delivery: next DATA seq to hand to the stack and
+    /// packets held behind a gap (None = already delivered UDP).
+    reorder_next: Option<u32>,
+    reorder_buf: BTreeMap<u32, Option<Vec<u8>>>,
+    reorder_gap_since: Option<Instant>,
     /// (field, acked) declarations we owe the peer until `seen`.
     declarations: Vec<(Field, bool)>,
     /// Fields queued to ride the next packet or go standalone:
@@ -824,6 +837,14 @@ impl Task {
         if !self.conns.is_empty() || !self.udp_sessions.is_empty() || self.handshake.is_some() {
             timeout = Duration::from_millis(20);
         }
+        if self
+            .session
+            .as_ref()
+            .map(|s| s.reorder_gap_since.is_some())
+            .unwrap_or(false)
+        {
+            timeout = timeout.min(Duration::from_millis(10));
+        }
         if let Some(delay) = self.iface.poll_delay(self.now(), &self.sockets) {
             let d = Duration::from_micros(delay.total_micros());
             timeout = timeout.min(d.max(Duration::from_millis(1)));
@@ -889,7 +910,7 @@ impl Task {
                     tcp::SocketBuffer::new(vec![0u8; 2 * 1024 * 1024]),
                     tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
                 );
-                socket.set_congestion_control(tcp::CongestionControl::Cubic);
+                socket.set_congestion_control(tcp::CongestionControl::Reno);
                 let handle = self.sockets.add(socket);
                 let local_port = self.alloc_local_port();
                 let connect_result = {
@@ -1056,6 +1077,7 @@ impl Task {
             self.session.as_mut().unwrap().pending_fields.push(report);
             self.send_frame(&[wire::frame_type::NONE], &[], 0).await;
         }
+        self.flush_reorder_gap();
         // NACK incomplete FEC generations (5.5) so the peer sends
         // fresh-seed repairs instead of TCP eating the loss.
         let nack_entries = match &mut self.session {
@@ -1159,7 +1181,7 @@ impl Task {
                 },
                 init: wire::build_handshake_init(&self.psk, unix_seconds()),
                 attempt_deadline: Instant::now(),
-                attempt_timeout: Duration::from_millis(300),
+                attempt_timeout: Duration::from_millis(1000),
                 deadline: Instant::now() + HANDSHAKE_DEADLINE,
             });
             self.send_handshake_init().await;
@@ -1191,7 +1213,7 @@ impl Task {
             udp,
             init: wire::build_handshake_init(&self.psk, unix_seconds()),
             attempt_deadline: Instant::now(),
-            attempt_timeout: Duration::from_millis(300),
+            attempt_timeout: Duration::from_millis(1000),
             deadline: Instant::now() + HANDSHAKE_DEADLINE,
         });
         self.send_handshake_init().await;
@@ -1276,6 +1298,9 @@ impl Task {
                                 frags: HashMap::new(),
                                 seen_seqs: HashSet::new(),
                                 max_seq: None,
+                                reorder_next: None,
+                                reorder_buf: BTreeMap::new(),
+                                reorder_gap_since: None,
                                 declarations: self.initial_declarations(),
                                 pending_fields: Vec::new(),
                                 server_decls: HashMap::new(),
@@ -1649,9 +1674,11 @@ impl Task {
                 s.seen_seqs.retain(|n| *n >= floor);
             }
         }
-        // UDP replies demultiplex to sessions by inner port; the
-        // userspace stack only sees TCP (and ICMP for it).
-        if let Some((src, dst_port, payload)) = parse_udp_packet(&packet) {
+        // UDP replies demultiplex to sessions by inner port and are
+        // delivered immediately; a marker keeps the seq order for
+        // the TCP packets behind them.
+        let mut held = Some(packet);
+        if let Some((src, dst_port, payload)) = parse_udp_packet(held.as_ref().unwrap()) {
             if let Some(sess) = self
                 .udp_sessions
                 .values_mut()
@@ -1659,11 +1686,94 @@ impl Task {
             {
                 sess.last_active = Instant::now();
                 let _ = sess.to_app.try_send((src, payload));
-                return;
+                held = None;
             }
         }
-        if self.device.rx.len() < 1024 {
-            self.device.rx.push_back(packet);
+        let late = {
+            let s = self.session.as_mut().unwrap();
+            match s.reorder_next {
+                None => {
+                    s.reorder_next = Some(seq);
+                    false
+                }
+                Some(next) => (seq.wrapping_sub(next) as i32) < 0,
+            }
+        };
+        if late {
+            // Gap already skipped past this seq; hand it to the
+            // stack directly (TCP still wants the bytes).
+            if let Some(packet) = held {
+                if self.device.rx.len() < 4096 {
+                    self.device.rx.push_back(packet);
+                }
+            }
+            return;
+        }
+        {
+            let s = self.session.as_mut().unwrap();
+            s.reorder_buf.insert(seq, held);
+            if s.reorder_buf.len() > REORDER_MAX_BUFFERED {
+                // Buffer bound: skip the gap rather than grow.
+                if let Some((&smallest, _)) = s.reorder_buf.iter().next() {
+                    s.reorder_next = Some(smallest);
+                }
+            }
+        }
+        self.drain_reorder();
+    }
+
+    /// Hand buffered packets to the stack in DATA seq order while
+    /// the sequence is contiguous.
+    fn drain_reorder(&mut self) {
+        loop {
+            let packet = {
+                let s = self.session.as_mut().unwrap();
+                let Some(next) = s.reorder_next else { return };
+                match s.reorder_buf.remove(&next) {
+                    Some(held) => {
+                        s.reorder_next = Some(next.wrapping_add(1));
+                        held
+                    }
+                    None => {
+                        if s.reorder_buf.is_empty() {
+                            s.reorder_gap_since = None;
+                        } else if s.reorder_gap_since.is_none() {
+                            s.reorder_gap_since = Some(Instant::now());
+                        }
+                        return;
+                    }
+                }
+            };
+            if let Some(packet) = packet {
+                if self.device.rx.len() < 4096 {
+                    self.device.rx.push_back(packet);
+                }
+            }
+        }
+    }
+
+    /// Skip a reorder gap that outlived the deadline (loss the FEC
+    /// layer could not repair): delivery resumes at the oldest
+    /// buffered packet and TCP retransmission fills the hole.
+    fn flush_reorder_gap(&mut self) {
+        let skip_to = {
+            let s = match self.session.as_mut() {
+                Some(s) => s,
+                None => return,
+            };
+            match s.reorder_gap_since {
+                Some(since) if since.elapsed() >= REORDER_DEADLINE => {
+                    s.reorder_gap_since = None;
+                    s.reorder_buf.iter().next().map(|(&seq, _)| seq)
+                }
+                _ => None,
+            }
+        };
+        if let Some(seq) = skip_to {
+            if let Some(s) = self.session.as_mut() {
+                s.reorder_next = Some(seq);
+            }
+            self.drain_reorder();
         }
     }
 
@@ -2261,6 +2371,18 @@ mod tests {
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
+        mock_gateway_opts(psk, false, 0)
+    }
+
+    fn mock_gateway_opts(
+        psk: [u8; 32],
+        fec_down: bool,
+        download_bytes: usize,
+    ) -> (
+        SocketAddr,
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+    ) {
         let addr: SocketAddr = "127.0.0.1:15300".parse().unwrap();
         let (client_tx, mut server_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (server_tx, client_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2366,13 +2488,17 @@ mod tests {
                 tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
                 tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
             );
-            echo.set_congestion_control(tcp::CongestionControl::Cubic);
+            // Default Reno: models a Linux sender. smoltcp Cubic's
+            // byte-unit K makes recovery ~30s, unlike Linux Cubic.
             let mut echo_pending: VecDeque<u8> = VecDeque::new();
             echo.listen(80).unwrap();
             let echo_handle = sockets.add(echo);
 
             let mut counter = 0u64;
             let mut seq = 0u32;
+            let mut fec_enc_down = FecEncoder::new();
+            let mut fec_open_since: Option<Instant> = None;
+            let mut download_left = download_bytes;
             let mut declared_inner = false;
             loop {
                 tokio::select! {
@@ -2380,8 +2506,12 @@ mod tests {
                         let (len, from) = received.unwrap();
                         assert_eq!(from, client_addr);
                         let inner = crypto::obfs_unwrap(&obfs_key, &buf[..len]).unwrap();
-                        let packet = wire::open_data_packet(&key_c2s, &inner)
-                            .expect("client data packet must authenticate");
+                        let packet = match wire::open_data_packet(&key_c2s, &inner) {
+                            Some(p) => p,
+                            // Duplicate handshake-init (WAN retry) or
+                            // stray: a real server ignores these.
+                            None => continue,
+                        };
                         assert_eq!(packet.session_id, session_id);
                         let decoded = wire::decode_packet_plaintext(&packet.plaintext).unwrap();
                         let mut seen = Vec::new();
@@ -2427,6 +2557,19 @@ mod tests {
                         }
                         // Unwrap FEC generations (client sends them
                         // once we declared repairs wanted).
+                        if let Frame::Nack { entries } = &decoded.frame {
+                            let mut repairs = Vec::new();
+                            for (generation, have, try_count) in entries {
+                                repairs.extend(fec_enc_down.answer_nack(*generation, *have, *try_count));
+                            }
+                            for repair in repairs {
+                                let frame = wire::encode_fec_repair_frame(repair.generation, repair.k, repair.e, repair.seed, &repair.coded);
+                                let pt = wire::encode_packet_plaintext(&frame, 0, &[]);
+                                let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
+                                counter += 1;
+                                udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr).await.unwrap();
+                            }
+                        }
                         let frame = match decoded.frame {
                             Frame::FecData { inner, .. } => {
                                 wire::decode_frame(&inner).unwrap_or(Frame::None)
@@ -2435,7 +2578,11 @@ mod tests {
                             other => other,
                         };
                         if let Frame::Data { data, .. } = frame {
-                            assert!(declared_inner, "IP packet before inner-address declaration");
+                            if !declared_inner {
+                                // Reordered ahead of the declaration:
+                                // a real gateway drops it; TCP retries.
+                                continue;
+                            }
                             if let Some((src, dst_port, payload)) = parse_udp_packet(&data) {
                                 // UDP echo at 203.0.113.7:53.
                                 if dst_port == 53 {
@@ -2473,7 +2620,13 @@ mod tests {
                     if socket.can_recv() && echo_pending.len() < 512 * 1024 {
                         let mut data = vec![0u8; 64 * 1024];
                         if let Ok(n) = socket.recv_slice(&mut data) {
-                            echo_pending.extend(&data[..n]);
+                            if download_left > 0 && data[..n].starts_with(b"DOWNLOAD") {
+                                let chunk = vec![b'x'; download_left];
+                                echo_pending.extend(chunk);
+                                download_left = 0;
+                            } else {
+                                echo_pending.extend(&data[..n]);
+                            }
                         }
                     }
                     if socket.can_send() && !echo_pending.is_empty() {
@@ -2488,9 +2641,30 @@ mod tests {
                     }
                 }
                 iface.poll(now, &mut device, &mut sockets);
+                let mut out_frames: Vec<Vec<u8>> = Vec::new();
                 for packet in device.tx.drain(..) {
                     let frame = wire::encode_data_frame(seq, &packet);
                     seq += 1;
+                    if fec_down {
+                        if !fec_enc_down.has_open() { fec_open_since = Some(Instant::now()); }
+                        let (generation, index, repairs) = fec_enc_down.push(frame.clone(), 6);
+                        out_frames.push(wire::encode_fec_data_frame(generation, index, &frame));
+                        if !repairs.is_empty() { fec_open_since = None; }
+                        for repair in repairs {
+                            out_frames.push(wire::encode_fec_repair_frame(repair.generation, repair.k, repair.e, repair.seed, &repair.coded));
+                        }
+                    } else {
+                        out_frames.push(frame);
+                    }
+                }
+                if fec_down && fec_enc_down.has_open()
+                    && fec_open_since.map(|t| t.elapsed() >= Duration::from_millis(10)).unwrap_or(false) {
+                    fec_open_since = None;
+                    for repair in fec_enc_down.flush(6) {
+                        out_frames.push(wire::encode_fec_repair_frame(repair.generation, repair.k, repair.e, repair.seed, &repair.coded));
+                    }
+                }
+                for frame in out_frames {
                     let pt = wire::encode_packet_plaintext(&frame, 0, &[]);
                     let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
                     counter += 1;
@@ -2612,5 +2786,71 @@ mod tests {
             .await
             .expect("dial must resolve");
         assert!(result.is_err());
+    }
+
+    fn impair(
+        mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        delay_ms: u64,
+        loss_permille: u64,
+        mut seed: u64,
+    ) {
+        tokio::spawn(async move {
+            while let Some(dg) = rx.recv().await {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                if seed % 1000 < loss_permille { continue; }
+                let jitter = seed % 20;
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms + jitter)).await;
+                    let _ = tx.send(dg);
+                });
+            }
+        });
+    }
+
+    /// WAN simulation: 150ms each way (~300ms RTT + jitter), loss,
+    /// bulk download. Run: cargo test -p aero-tsubasa wan_download -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn wan_download_simulation() {
+        let scenarios: Vec<(bool, u64)> = match std::env::var("WAN_SCENARIOS") {
+                Ok(v) => v.split(',').filter_map(|p| { let mut it = p.split(':'); Some((it.next()? == "1", it.next()?.parse().ok()?)) }).collect(),
+                Err(_) => vec![(true, 0), (true, 10), (true, 30), (false, 10), (false, 30)],
+            };
+            for (fec_down, loss) in scenarios {
+            let psk = [77u8; 32];
+            let bytes: usize = std::env::var("WAN_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
+            let (server, to_server, from_server) = mock_gateway_opts(psk, fec_down, bytes);
+            let (client_tx, impair_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            impair(impair_rx, to_server, 150, loss, 0x1234567);
+            let (impair_tx, client_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            impair(from_server, impair_tx, 150, loss, 0x89abcdef);
+            let mut cfg = node();
+            cfg.server = server.ip().to_string();
+            cfg.server_port = server.port();
+            let validated = validate(&cfg).unwrap();
+            let client = Client::with_psk_memory(validated, psk, server, client_tx, client_rx).await;
+            let start = Instant::now();
+            let mut stream = tokio::time::timeout(Duration::from_secs(30), client.dial("203.0.113.7", 80))
+                .await.expect("dial timeout").expect("dial");
+            stream.write_all(b"DOWNLOAD\n").await.unwrap();
+            let mut received = vec![0u8; bytes];
+            let ok = tokio::time::timeout(Duration::from_secs(90), async {
+                let mut off = 0;
+                while off < bytes {
+                    let n = stream.read(&mut received[off..]).await?;
+                    if n == 0 { break; }
+                    off += n;
+                    if off % 262144 < n { println!("  progress {off}B at {:.2}s", start.elapsed().as_secs_f64()); }
+                }
+                Ok::<usize, std::io::Error>(off)
+            }).await;
+            let secs = start.elapsed().as_secs_f64();
+            match ok {
+                Ok(Ok(_)) => println!("fec={fec_down} loss={}%% {bytes}B in {secs:.2}s = {:.0} KB/s", loss as f64 / 10.0, bytes as f64 / secs / 1024.0),
+                other => println!("fec={fec_down} loss={}%% FAILED after {secs:.2}s: {:?}", loss as f64 / 10.0, other.map(|r| r.map(|_| ()))),
+            }
+        }
     }
 }

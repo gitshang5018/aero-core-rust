@@ -22,4 +22,5 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "proto-ipv4",
     "socket-tcp",
     "socket-tcp-cubic",
+    "socket-tcp-reno",
 ] }

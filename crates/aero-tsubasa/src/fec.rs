@@ -69,6 +69,7 @@ struct Generation {
     repairs: Vec<(u32, Vec<u8>)>,
     delivered: bool,
     first_seen: Instant,
+    last_seen: Instant,
     nack_try: u8,
     last_nack: Option<Instant>,
 }
@@ -81,7 +82,7 @@ pub struct FecDecoder {
     order: Vec<u32>,
 }
 
-const MAX_GENERATIONS: usize = 128;
+const MAX_GENERATIONS: usize = 512;
 const MAX_K: usize = 256;
 const MAX_E: usize = 4096;
 
@@ -115,6 +116,7 @@ impl FecDecoder {
                     repairs: Vec::new(),
                     delivered: false,
                     first_seen: Instant::now(),
+                    last_seen: Instant::now(),
                     nack_try: 0,
                     last_nack: None,
                 },
@@ -127,6 +129,7 @@ impl FecDecoder {
     /// (usually empty: sources themselves are delivered by the caller).
     pub fn add_source(&mut self, generation: u32, index: u16, inner: Vec<u8>) -> Vec<Vec<u8>> {
         let g = self.generation(generation);
+        g.last_seen = Instant::now();
         g.sources.entry(index).or_insert(inner);
         self.try_recover(generation)
     }
@@ -145,6 +148,7 @@ impl FecDecoder {
             return Vec::new();
         }
         let g = self.generation(generation);
+        g.last_seen = Instant::now();
         g.k = Some(k as usize);
         g.e = Some(e as usize);
         if !g.repairs.iter().any(|(s, _)| *s == seed) {
@@ -157,15 +161,19 @@ impl FecDecoder {
     /// NACK entries (5.5): the peer answers with fresh-seed repairs.
     /// Without this, loss past the declared repairs reaches TCP and
     /// collapses its window on a lossy path. Each generation is
-    /// asked at most 4 times, 400ms apart; `try` counts up so a
-    /// duplicated request is answered once.
+    /// asked at most 8 times, 350ms apart; `try` counts up so a
+    /// duplicated request is answered once. The grace runs from
+    /// the generation's last arrival: repairs ride the same burst
+    /// as sources, so 60ms of silence means the rest is lost, and
+    /// waiting longer only delays recovery past the sender's
+    /// dupACK reaction.
     pub fn nack_entries(&mut self, now: Instant) -> Vec<(u32, u16, u8)> {
         let mut out = Vec::new();
         for id in self.order.clone() {
             let Some(g) = self.generations.get_mut(&id) else {
                 continue;
             };
-            if g.delivered || g.nack_try >= 4 {
+            if g.delivered || g.nack_try >= 8 {
                 continue;
             }
             let have = g.sources.len() + g.repairs.len();
@@ -176,11 +184,11 @@ impl FecDecoder {
                 // one; only ask once it is clearly old.
                 None => now.duration_since(g.first_seen) > Duration::from_millis(600),
             };
-            if !short || now.duration_since(g.first_seen) < Duration::from_millis(150) {
+            if !short || now.duration_since(g.last_seen) < Duration::from_millis(60) {
                 continue;
             }
             if g.last_nack
-                .map(|t| now.duration_since(t) < Duration::from_millis(400))
+                .map(|t| now.duration_since(t) < Duration::from_millis(350))
                 .unwrap_or(false)
             {
                 continue;
@@ -347,7 +355,7 @@ pub struct FecEncoder {
 }
 
 pub const GENERATION_K: usize = 16;
-const MAX_RECENT: usize = 32;
+const MAX_RECENT: usize = 256;
 
 impl Default for FecEncoder {
     fn default() -> Self {
