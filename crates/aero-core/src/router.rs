@@ -1,11 +1,16 @@
 //! Route matching: domain/ip/port/source/protocol/inbound conditions,
-//! logical rules with invert, binary .srs rule-sets, and actions
-//! (route / reject / sniff / hijack-dns).
+//! logical rules with invert, binary .srs rule-sets (local / inline /
+//! remote with timed update, cache-file persistence and hot swap),
+//! and actions (route / reject / sniff / hijack-dns).
+use crate::cache::{CacheStore, SavedRuleSet};
 use crate::config::{BoxErr, Config, RouteRule};
+use crate::outbound::Outbounds;
+use crate::remote_ruleset::{self, FetchOutcome, RemoteDef};
 use crate::ruleset::{HeadlessRule, MatchCtx, RuleSet};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Destination {
@@ -57,14 +62,88 @@ pub enum RouteAction {
     HijackDns,
 }
 
+/// Hot-swappable rule-set content: remote updates replace the inner
+/// Arc after a successful parse; in-flight matches keep the old set.
+pub struct RuleSetHandle {
+    inner: RwLock<Arc<RuleSet>>,
+}
+
+impl RuleSetHandle {
+    fn new(set: RuleSet) -> Arc<RuleSetHandle> {
+        Arc::new(RuleSetHandle {
+            inner: RwLock::new(Arc::new(set)),
+        })
+    }
+    pub fn matches(&self, ctx: &MatchCtx) -> bool {
+        self.inner.read().unwrap().matches(ctx)
+    }
+    pub fn rule_count(&self) -> usize {
+        self.inner.read().unwrap().rules.len()
+    }
+    fn replace(&self, set: RuleSet) {
+        *self.inner.write().unwrap() = Arc::new(set);
+    }
+}
+
+#[derive(Default, Clone)]
+struct RemoteState {
+    loaded: bool,
+    last_updated: i64,
+    etag: String,
+}
+
+struct RemoteShared {
+    defs: Vec<RemoteDef>,
+    state: Mutex<HashMap<String, RemoteState>>,
+    cache: Arc<CacheStore>,
+}
+
 pub struct Router {
     rules: Vec<RouteRule>,
     final_outbound: String,
-    pub rule_sets: HashMap<String, RuleSet>,
+    pub rule_sets: HashMap<String, Arc<RuleSetHandle>>,
+    remote: Arc<RemoteShared>,
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn default_format(path_or_url: &str) -> &'static str {
+    let path = path_or_url.split(['?', '#']).next().unwrap_or(path_or_url);
+    if path.ends_with(".json") {
+        "source"
+    } else {
+        "binary"
+    }
+}
+
+pub fn parse_rule_set_bytes(format: &str, content: &[u8]) -> Result<RuleSet, BoxErr> {
+    match format {
+        "source" => {
+            let value: serde_json::Value = serde_json::from_slice(content)
+                .map_err(|e| format!("rule-set source parse: {e}"))?;
+            let mut set = RuleSet::default();
+            if let Some(rules) = value.get("rules").and_then(|v| v.as_array()) {
+                for r in rules {
+                    set.rules.push(headless_from_json(r));
+                }
+            }
+            Ok(set)
+        }
+        _ => RuleSet::parse(content),
+    }
 }
 
 impl Router {
     pub fn new(cfg: &Config) -> Result<Router, BoxErr> {
+        Self::new_with_cache(cfg, CacheStore::open(cfg)?)
+    }
+
+    pub fn new_with_cache(cfg: &Config, cache: Arc<CacheStore>) -> Result<Router, BoxErr> {
         let (rules, final_outbound, rule_set_defs) = match &cfg.route {
             Some(r) => (
                 r.rules.clone(),
@@ -75,36 +154,157 @@ impl Router {
             ),
             None => (Vec::new(), cfg.outbounds[0].tag().to_string(), Vec::new()),
         };
-        let mut rule_sets = HashMap::new();
+        let mut rule_sets: HashMap<String, Arc<RuleSetHandle>> = HashMap::new();
+        let mut remote_defs: Vec<RemoteDef> = Vec::new();
+        let mut remote_state: HashMap<String, RemoteState> = HashMap::new();
         for def in &rule_set_defs {
-            let tag = def.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            let kind = def.get("type").and_then(|v| v.as_str()).unwrap_or("local");
-            let format = def.get("format").and_then(|v| v.as_str()).unwrap_or("binary");
-            if tag.is_empty() {
+            let tags: Vec<String> = match def.get("tag") {
+                Some(serde_json::Value::String(t)) => vec![t.clone()],
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if tags.is_empty() || tags.iter().any(|t| t.is_empty()) {
                 return Err("config error: route.rule_set entry missing tag".into());
             }
-            match kind {
-                "local" => {
-                    let path = def
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| format!("rule-set {tag} missing path"))?;
-                    let set = if format == "source" {
-                        load_source_rule_set(path)?
-                    } else {
-                        RuleSet::load(path)?
-                    };
-                    eprintln!(
-                        "[aero-core] rule-set {tag} loaded: {} rule(s)",
-                        set.rules.len()
-                    );
-                    rule_sets.insert(tag.to_string(), set);
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported rule-set type {other} ({tag}): only local is implemented"
-                    )
-                    .into());
+            let kind = def.get("type").and_then(|v| v.as_str()).unwrap_or("inline");
+            for tag in &tags {
+                let expand = |s: &str| s.replace("{tag}", tag);
+                match kind {
+                    "local" => {
+                        let path = def
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(expand)
+                            .ok_or_else(|| format!("rule-set {tag} missing path"))?;
+                        let format = def
+                            .get("format")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_else(|| default_format(&path));
+                        let set = if format == "source" {
+                            load_source_rule_set(&path)?
+                        } else {
+                            RuleSet::load(&path)?
+                        };
+                        eprintln!(
+                            "[aero-core] rule-set {tag} loaded: {} rule(s)",
+                            set.rules.len()
+                        );
+                        rule_sets.insert(tag.clone(), RuleSetHandle::new(set));
+                    }
+                    "inline" | "" => {
+                        let mut set = RuleSet::default();
+                        if let Some(rules) = def.get("rules").and_then(|v| v.as_array()) {
+                            for r in rules {
+                                set.rules.push(headless_from_json(r));
+                            }
+                        }
+                        rule_sets.insert(tag.clone(), RuleSetHandle::new(set));
+                    }
+                    "remote" => {
+                        let url = def
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(expand)
+                            .ok_or_else(|| format!("rule-set {tag} missing url"))?;
+                        let format = def
+                            .get("format")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_else(|| default_format(&url))
+                            .to_string();
+                        if format != "binary" && format != "source" {
+                            return Err(format!(
+                                "rule-set {tag} unknown format {format}"
+                            )
+                            .into());
+                        }
+                        let remote = RemoteDef {
+                            tag: tag.clone(),
+                            url_hash: RemoteDef::url_hash(&url),
+                            url,
+                            format,
+                            initial_path: def
+                                .get("initial_path")
+                                .and_then(|v| v.as_str())
+                                .map(expand),
+                            update_interval: remote_ruleset::update_interval_of(def),
+                            download_detour: def
+                                .get("download_detour")
+                                .and_then(|v| v.as_str())
+                                .map(String::from)
+                                .or_else(|| {
+                                    def.get("http_client")
+                                        .and_then(|h| h.get("detour"))
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from)
+                                }),
+                        };
+                        // Startup path 1: cache-file hit (url hash
+                        // must match when present, like Go).
+                        let mut state = RemoteState::default();
+                        let mut set = RuleSet::default();
+                        if let Some(saved) = cache.rule_set(tag) {
+                            if saved.url_hash.is_empty() || saved.url_hash == remote.url_hash {
+                                match parse_rule_set_bytes(&remote.format, &saved.content) {
+                                    Ok(parsed) => {
+                                        eprintln!(
+                                            "[aero-core] rule-set {tag} restored from cache: {} rule(s)",
+                                            parsed.rules.len()
+                                        );
+                                        set = parsed;
+                                        state = RemoteState {
+                                            loaded: true,
+                                            last_updated: saved.last_updated,
+                                            etag: saved.etag,
+                                        };
+                                    }
+                                    Err(e) => eprintln!(
+                                        "[aero-core] rule-set {tag} cached content unusable ({e}); will refetch"
+                                    ),
+                                }
+                            } else {
+                                eprintln!(
+                                    "[aero-core] rule-set {tag} cached from another url; will refetch"
+                                );
+                            }
+                        }
+                        // Startup path 1b: initial_path seed file.
+                        if !state.loaded {
+                            if let Some(path) = &remote.initial_path {
+                                match std::fs::read(path)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|c| {
+                                        parse_rule_set_bytes(&remote.format, &c)
+                                            .map_err(|e| e.to_string())
+                                    }) {
+                                    Ok(parsed) => {
+                                        eprintln!(
+                                            "[aero-core] rule-set {tag} loaded from initial_path: {} rule(s)",
+                                            parsed.rules.len()
+                                        );
+                                        set = parsed;
+                                        state.loaded = true;
+                                        // last_updated stays 0: first
+                                        // background update is due now.
+                                    }
+                                    Err(e) => eprintln!(
+                                        "[aero-core] rule-set {tag} initial_path {path}: {e}"
+                                    ),
+                                }
+                            }
+                        }
+                        rule_sets.insert(tag.clone(), RuleSetHandle::new(set));
+                        remote_state.insert(tag.clone(), state);
+                        remote_defs.push(remote);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported rule-set type {other} ({tag})"
+                        )
+                        .into());
+                    }
                 }
             }
         }
@@ -112,7 +312,106 @@ impl Router {
             rules,
             final_outbound,
             rule_sets,
+            remote: Arc::new(RemoteShared {
+                defs: remote_defs,
+                state: Mutex::new(remote_state),
+                cache,
+            }),
         })
+    }
+
+    pub fn remote_tags(&self) -> Vec<String> {
+        self.remote.defs.iter().map(|d| d.tag.clone()).collect()
+    }
+
+    pub fn remote_loaded(&self, tag: &str) -> bool {
+        self.remote
+            .state
+            .lock()
+            .unwrap()
+            .get(tag)
+            .map(|s| s.loaded)
+            .unwrap_or(false)
+    }
+
+    /// One fetch attempt for a remote rule-set. On success the new
+    /// content is parsed first, then hot-swapped and persisted; a
+    /// parse/fetch failure leaves the previous set untouched.
+    pub async fn fetch_remote(
+        &self,
+        tag: &str,
+        outbounds: &Arc<Outbounds>,
+    ) -> Result<bool, BoxErr> {
+        fetch_remote_shared(&self.remote, &self.rule_sets, tag, outbounds).await
+    }
+
+    /// Serve-time startup for remote rule-sets, then the timed
+    /// update loops. Startup paths: cache/initial_path hit starts
+    /// immediately (stale content refreshes in background); no cache
+    /// fetches once before serving; fetch failure starts with an
+    /// empty set and retries with backoff — the proxy still serves
+    /// (unlike Go, which refuses to start; documented difference).
+    pub async fn start_remote(&self, outbounds: &Arc<Outbounds>) {
+        for def in &self.remote.defs {
+            let state = self
+                .remote
+                .state
+                .lock()
+                .unwrap()
+                .get(&def.tag)
+                .cloned()
+                .unwrap_or_default();
+            let mut failures = 0u32;
+            let initial_delay = if !state.loaded {
+                match self.fetch_remote(&def.tag, outbounds).await {
+                    Ok(_) => def.update_interval,
+                    Err(e) => {
+                        eprintln!(
+                            "[aero-core] rule-set {} initial fetch failed: {e}; starting empty, will retry",
+                            def.tag
+                        );
+                        failures = 1;
+                        remote_ruleset::backoff(failures, def.update_interval)
+                    }
+                }
+            } else if state.last_updated == 0 {
+                Duration::ZERO // initial_path seed: refresh now
+            } else {
+                let due = state.last_updated + def.update_interval.as_secs() as i64;
+                let wait = due - now_unix();
+                if wait <= 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(wait as u64)
+                }
+            };
+            let shared = self.remote.clone();
+            let handles = self.rule_sets.clone();
+            let def = def.clone();
+            let outbounds = outbounds.clone();
+            tokio::spawn(async move {
+                let mut delay = initial_delay;
+                let mut failures = failures;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    match fetch_remote_shared(&shared, &handles, &def.tag, &outbounds).await {
+                        Ok(_) => {
+                            failures = 0;
+                            delay = def.update_interval;
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            delay = remote_ruleset::backoff(failures, def.update_interval);
+                            eprintln!(
+                                "[aero-core] rule-set {} update failed: {e}; retry in {}s",
+                                def.tag,
+                                delay.as_secs()
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 
     pub fn evaluate(&self, dst: &Destination) -> RouteAction {
@@ -349,18 +648,82 @@ pub fn cidr_contains(cidr: &str, ip: IpAddr) -> bool {
     }
 }
 
-fn load_source_rule_set(path: &str) -> Result<RuleSet, BoxErr> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read rule-set {path}: {e}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("rule-set {path} parse: {e}"))?;
-    let mut set = RuleSet::default();
-    if let Some(rules) = value.get("rules").and_then(|v| v.as_array()) {
-        for r in rules {
-            set.rules.push(headless_from_json(r));
+async fn fetch_remote_shared(
+    shared: &Arc<RemoteShared>,
+    handles: &HashMap<String, Arc<RuleSetHandle>>,
+    tag: &str,
+    outbounds: &Arc<Outbounds>,
+) -> Result<bool, BoxErr> {
+    let def = shared
+        .defs
+        .iter()
+        .find(|d| d.tag == tag)
+        .cloned()
+        .ok_or_else(|| format!("rule-set {tag} is not remote"))?;
+    let etag = shared
+        .state
+        .lock()
+        .unwrap()
+        .get(tag)
+        .map(|s| s.etag.clone())
+        .unwrap_or_default();
+    match remote_ruleset::fetch(&def, &etag, outbounds).await? {
+        FetchOutcome::NotModified => {
+            let now = now_unix();
+            {
+                let mut state = shared.state.lock().unwrap();
+                if let Some(s) = state.get_mut(tag) {
+                    s.last_updated = now;
+                    s.loaded = true;
+                }
+            }
+            shared.cache.touch_rule_set(tag, now, &def.url_hash);
+            eprintln!("[aero-core] rule-set {tag} not modified");
+            Ok(false)
+        }
+        FetchOutcome::Updated { content, etag } => {
+            // Parse before swap: a bad download never evicts the
+            // working set.
+            let set = parse_rule_set_bytes(&def.format, &content)
+                .map_err(|e| format!("rule-set {tag} downloaded content: {e}"))?;
+            let count = set.rules.len();
+            if let Some(handle) = handles.get(tag) {
+                handle.replace(set);
+            }
+            let now = now_unix();
+            {
+                let mut state = shared.state.lock().unwrap();
+                state.insert(
+                    tag.to_string(),
+                    RemoteState {
+                        loaded: true,
+                        last_updated: now,
+                        etag: etag.clone(),
+                    },
+                );
+            }
+            if let Err(e) = shared.cache.save_rule_set(
+                tag,
+                &SavedRuleSet {
+                    content,
+                    last_updated: now,
+                    etag,
+                    url_hash: def.url_hash.clone(),
+                },
+            ) {
+                eprintln!("[aero-core] rule-set {tag} cache save failed: {e}");
+            }
+            eprintln!("[aero-core] rule-set {tag} updated: {count} rule(s)");
+            Ok(true)
         }
     }
-    Ok(set)
+}
+
+fn load_source_rule_set(path: &str) -> Result<RuleSet, BoxErr> {
+    let content = std::fs::read(path)
+        .map_err(|e| format!("cannot read rule-set {path}: {e}"))?;
+    parse_rule_set_bytes("source", &content)
+        .map_err(|e| format!("rule-set {path}: {e}").into())
 }
 
 fn json_string_list(v: Option<&serde_json::Value>) -> Vec<String> {
@@ -399,6 +762,23 @@ pub fn headless_from_json(v: &serde_json::Value) -> HeadlessRule {
             rule.domain_suffix_root.insert(d.to_ascii_lowercase());
         }
     }
+    rule.query_type = match v.get("query_type") {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| match x {
+                serde_json::Value::Number(n) => n.as_u64().map(|n| n as u16),
+                serde_json::Value::String(s) => crate::dns::qtype_from_name(s),
+                _ => None,
+            })
+            .collect(),
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().map(|n| vec![n as u16]).unwrap_or_default()
+        }
+        Some(serde_json::Value::String(s)) => {
+            crate::dns::qtype_from_name(s).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
     rule.domain_keyword = json_string_list(v.get("domain_keyword"));
     rule.domain_regex = json_string_list(v.get("domain_regex"));
     rule.network = json_string_list(v.get("network"));
@@ -540,5 +920,184 @@ mod tests {
         assert!(!cidr_contains("10.0.0.1/32", "10.0.0.2".parse().unwrap()));
         assert!(cidr_contains("2001:db8::/32", "2001:db8::1".parse().unwrap()));
         assert!(!cidr_contains("2001:db8::/32", "2001:db9::1".parse().unwrap()));
+    }
+
+    // ---- batch C: remote rule-set acceptance ----
+
+    struct TestHttp {
+        port: u16,
+        state: Arc<Mutex<(u16, String, String, usize)>>, // status, etag, body, count
+    }
+
+    async fn test_http(body: &str, etag: &str) -> TestHttp {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new((200u16, etag.to_string(), body.to_string(), 0usize)));
+        let shared = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (status, etag, body) = {
+                        let mut g = shared.lock().unwrap();
+                        g.3 += 1;
+                        (g.0, g.1.clone(), g.2.clone())
+                    };
+                    let resp = if status == 200
+                        && !etag.is_empty()
+                        && req.contains(&format!("If-None-Match: {etag}"))
+                    {
+                        "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status} X\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        TestHttp { port, state }
+    }
+
+    fn remote_cfg(dir: &std::path::Path, url: &str, extra: &str) -> Config {
+        Config::parse(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"selector","tag":"proxy","outbounds":["direct"]}}],
+                "route":{{"final":"proxy","rules":[{{"rule_set":["geosite"],"outbound":"direct"}}],
+                          "rule_set":[{{"type":"remote","tag":"geosite","format":"source","url":"{url}","update_interval":"1d"{extra}}}]}},
+                "experimental":{{"cache_file":{{"enabled":true,"path":"{}/cache.db","store_fakeip":true}}}}}}"#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("aero-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn remote_no_cache_fetch_hot_swap_and_cache_restart() {
+        let dir = temp_dir("remote-fetch");
+        let http = test_http(
+            r#"{"rules":[{"domain_suffix":["example.com"]}]}"#,
+            "\"v1\"",
+        )
+        .await;
+        let url = format!("http://127.0.0.1:{}/geosite.json", http.port);
+        let cfg = remote_cfg(&dir, &url, "");
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        // Startup path 2: no cache -> not loaded until fetch.
+        assert!(!router.remote_loaded("geosite"));
+        assert_eq!(
+            router.evaluate(&dst("www.example.com", 443, "tcp")),
+            RouteAction::Outbound("proxy".into())
+        );
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        assert!(router.fetch_remote("geosite", &outbounds).await.unwrap());
+        assert!(router.remote_loaded("geosite"));
+        assert_eq!(
+            router.evaluate(&dst("www.example.com", 443, "tcp")),
+            RouteAction::Outbound("direct".into())
+        );
+        assert!(dir.join("cache.db.aero.json").exists(), "cache must落盘");
+
+        // ETag 304: no swap, still loaded.
+        assert!(!router.fetch_remote("geosite", &outbounds).await.unwrap());
+
+        // Hot swap: new content replaces old atomically.
+        {
+            let mut g = http.state.lock().unwrap();
+            g.1 = "\"v2\"".to_string();
+            g.2 = r#"{"rules":[{"domain_suffix":["other.org"]}]}"#.to_string();
+        }
+        assert!(router.fetch_remote("geosite", &outbounds).await.unwrap());
+        assert_eq!(
+            router.evaluate(&dst("www.example.com", 443, "tcp")),
+            RouteAction::Outbound("proxy".into())
+        );
+        assert_eq!(
+            router.evaluate(&dst("www.other.org", 443, "tcp")),
+            RouteAction::Outbound("direct".into())
+        );
+        let count_before = http.state.lock().unwrap().3;
+
+        // Startup path 1: cache hit -> loaded without any fetch.
+        let cache2 = CacheStore::open(&cfg).unwrap();
+        let router2 = Router::new_with_cache(&cfg, cache2).unwrap();
+        assert!(router2.remote_loaded("geosite"));
+        assert_eq!(
+            router2.evaluate(&dst("www.other.org", 443, "tcp")),
+            RouteAction::Outbound("direct".into())
+        );
+        assert_eq!(http.state.lock().unwrap().3, count_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_failure_empty_then_retains_old() {
+        let dir = temp_dir("remote-fail");
+        // Closed port: startup path 3 (no cache + fetch failure).
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let cfg = remote_cfg(&dir, &format!("http://127.0.0.1:{dead_port}/g.json"), "");
+        let router = Router::new(&cfg).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        assert!(router.fetch_remote("geosite", &outbounds).await.is_err());
+        assert!(!router.remote_loaded("geosite"));
+
+        // Good fetch, then 500 and garbage body: old set retained.
+        let http = test_http(r#"{"rules":[{"domain_suffix":["example.com"]}]}"#, "\"v1\"").await;
+        let cfg = remote_cfg(&dir, &format!("http://127.0.0.1:{}/g.json", http.port), "");
+        let router = Router::new(&cfg).unwrap();
+        assert!(router.fetch_remote("geosite", &outbounds).await.unwrap());
+        http.state.lock().unwrap().0 = 500;
+        assert!(router.fetch_remote("geosite", &outbounds).await.is_err());
+        assert_eq!(
+            router.evaluate(&dst("www.example.com", 443, "tcp")),
+            RouteAction::Outbound("direct".into())
+        );
+        {
+            let mut g = http.state.lock().unwrap();
+            g.0 = 200;
+            g.1 = "\"v2\"".to_string();
+            g.2 = "not json".to_string();
+        }
+        assert!(router.fetch_remote("geosite", &outbounds).await.is_err());
+        assert_eq!(
+            router.evaluate(&dst("www.example.com", 443, "tcp")),
+            RouteAction::Outbound("direct".into()),
+            "bad download must not evict working set"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_initial_path_seed() {
+        let dir = temp_dir("remote-initial");
+        let seed = dir.join("seed.json");
+        std::fs::write(&seed, r#"{"rules":[{"domain_suffix":["seed.example"]}]}"#).unwrap();
+        let cfg = remote_cfg(
+            &dir,
+            "http://127.0.0.1:1/g.json",
+            &format!(r#","initial_path":"{}""#, seed.display()),
+        );
+        let router = Router::new(&cfg).unwrap();
+        assert!(router.remote_loaded("geosite"));
+        assert_eq!(
+            router.evaluate(&dst("www.seed.example", 443, "tcp")),
+            RouteAction::Outbound("direct".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

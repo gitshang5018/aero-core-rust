@@ -1,6 +1,6 @@
 [package]
 name = "aero-core"
-version = "0.9.0"
+version = "0.11.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Rust proxy core compatible with the AeroWrt-generated sing-box config subset"
@@ -57,6 +57,10 @@ smoltcp = { version = "0.12", default-features = false, features = [
     "socket-tcp",
     "socket-tcp-cubic",
 ] }
+# Batch B: uTLS cert-compression (brotli) + TUN inbound (tun-rs async
+# tokio device; no address-management, Linux ioctl path in tun-rs).
+brotli = { version = "9", default-features = false, features = ["std"] }
+tun-rs = { version = "2.8", default-features = false, features = ["async"] }
 # Tsubasa (phase 3 batch 2): independent crate under PolyForm
 # Noncommercial 1.0.0 (see crates/aero-tsubasa/NOTICE); feature-isolated
 # so a build can exclude it with --no-default-features.

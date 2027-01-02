@@ -157,6 +157,11 @@ pub struct RouteRule {
     pub ip_is_private: bool,
     #[serde(default, deserialize_with = "string_or_vec")]
     pub rule_set: Vec<String>,
+    /// DNS rules: match only when one of these servers prefers the
+    /// domain (hosts exact hit). Route rules: parsed, not evaluated
+    /// (no outbound implements preferred-domain yet).
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub preferred_by: Vec<String>,
     #[serde(default)]
     pub port: Vec<u16>,
     #[serde(default, deserialize_with = "string_or_vec")]

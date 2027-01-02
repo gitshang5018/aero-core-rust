@@ -14,7 +14,10 @@ mod transport;
 mod transport_xhttp;
 mod config;
 mod inbound;
+mod inbound_tun;
 mod outbound;
+mod cache;
+mod remote_ruleset;
 mod router;
 mod ruleset;
 
@@ -49,7 +52,7 @@ async fn run() -> Result<(), BoxErr> {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
             println!(
-                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,dns,fakeip,ruleset,sniff,tproxy,hysteria2,tuic,anytls,wireguard{}",
+                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,utls,tun,dns,fakeip,hosts,dhcp,remote-ruleset,cache-file,sniff,tproxy,hysteria2,tuic,anytls,wireguard{}",
                 if cfg!(feature = "tsubasa") {
                     ",tsubasa-udp-obfs-fec"
                 } else {
@@ -78,12 +81,17 @@ async fn run() -> Result<(), BoxErr> {
             }
             // Tsubasa nodes with options this build does not implement
             // (faketcp, look, via, also/ports) fail here, not at dial.
+            tls::validate_tls_fingerprints(&cfg)?;
+            inbound_tun::validate_tun_inbounds(&cfg)?;
             outbound::validate_hy2_outbounds(&cfg)?;
             outbound::validate_batch_a_outbounds(&cfg)?;
             outbound::validate_tsubasa_outbounds(&cfg)?;
             if cmd == "check" {
-                let router = Router::new(&cfg)?;
-                let _dns = dns::DnsEngine::new(&cfg)?;
+                // Check validates and loads cache/initial_path only;
+                // it never fetches remote rule-sets.
+                let cache = cache::CacheStore::open(&cfg)?;
+                let router = Router::new_with_cache(&cfg, cache.clone())?;
+                let _dns = dns::DnsEngine::new_with_cache(&cfg, cache)?;
                 println!(
                     "config ok: {} inbounds, {} outbounds, {} rule-set(s)",
                     cfg.inbounds.len(),
@@ -99,7 +107,8 @@ async fn run() -> Result<(), BoxErr> {
 }
 
 async fn serve(cfg: Config) -> Result<(), BoxErr> {
-    let router = Router::new(&cfg)?;
+    let cache = cache::CacheStore::open(&cfg)?;
+    let router = Router::new_with_cache(&cfg, cache.clone())?;
     let placeholders: Vec<&str> = cfg
         .outbounds
         .iter()
@@ -114,8 +123,11 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
         );
     }
     let outbounds = Arc::new(Outbounds::new(&cfg));
-    let dns = Arc::new(dns::DnsEngine::new(&cfg)?);
+    let dns = Arc::new(dns::DnsEngine::new_with_cache(&cfg, cache)?);
     outbounds.set_dns(dns.clone());
+    // Remote rule-sets: initial fetch (no-cache path) before
+    // serving, timed updates with backoff in background.
+    router.start_remote(&outbounds).await;
     let ctx = Arc::new(Context {
         router,
         outbounds,
@@ -172,6 +184,21 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
                     inbound::serve_direct(&listen, port, tag, override_host, override_port, ctx)
                         .await
                 }));
+            }
+            "tun" => {
+                match inbound_tun::parse_tun_config(ib) {
+                    Ok(tun_cfg) => {
+                        let ctx = ctx.clone();
+                        tasks.push(tokio::spawn(async move {
+                            if let Err(e) = inbound_tun::serve_tun(tun_cfg, tag, ctx).await {
+                                eprintln!("[aero-core] tun inbound failed: {e}");
+                                return Err(e);
+                            }
+                            Ok(())
+                        }));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             other => {
                 eprintln!("[aero-core] warning: inbound type {other} ({tag}) not served");

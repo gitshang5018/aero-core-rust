@@ -1,6 +1,7 @@
-//! TLS client (rustls + ring) plus hand-written Reality TLS 1.3
-//! (tls_reality). SNI / ALPN / insecure from the outbound's `tls`
-//! object. uTLS fingerprinting is ignored with a one-time warning.
+//! TLS client: plain nodes use rustls + ring; Reality and uTLS
+//! fingerprint nodes use the hand-written TLS 1.3 client in
+//! tls_reality (shared ClientHello constructor, batch B). SNI / ALPN /
+//! insecure from the outbound's `tls` object.
 use crate::config::{BoxErr, Outbound};
 use crate::stream::{boxed, BoxStream};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -8,7 +9,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 pub struct TlsOptions {
     pub enabled: bool,
@@ -19,6 +20,7 @@ pub struct TlsOptions {
     pub reality_public_key: Option<String>,
     pub reality_short_id: Option<String>,
     pub utls: bool,
+    pub fingerprint: Option<String>,
 }
 
 impl TlsOptions {
@@ -49,6 +51,10 @@ impl TlsOptions {
                 .and_then(|r| r.get("enabled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            fingerprint: get("utls")
+                .and_then(|r| r.get("fingerprint"))
+                .and_then(Value::as_str)
+                .map(String::from),
         }
     }
 }
@@ -140,18 +146,20 @@ pub async fn wrap(
             .as_deref()
             .map(|h| hex_decode(h).unwrap_or_default())
             .unwrap_or_default();
-        let params = crate::tls_reality::RealityParams { public_key, short_id };
+        let fingerprint = match &opts.fingerprint {
+            Some(name) => crate::tls_reality::Fingerprint::parse(name)?,
+            None => crate::tls_reality::Fingerprint::Chrome,
+        };
+        let params = crate::tls_reality::HandTlsParams {
+            fingerprint,
+            reality: Some(crate::tls_reality::RealityParams { public_key, short_id }),
+            insecure: opts.insecure,
+        };
         let (s, a, flag) = crate::tls_reality::connect(stream, &sni, &alpn, &params).await?;
-        return Ok((s, a, Some(flag)));
+        return Ok((s, a, flag));
     }
     if !opts.enabled {
         return Ok((stream, None, None));
-    }
-    if opts.utls {
-        static WARN: Once = Once::new();
-        WARN.call_once(|| {
-            eprintln!("[aero-core] warning: utls fingerprint ignored (rustls backend)");
-        });
     }
     let alpn: Vec<String> = if opts.alpn.is_empty() {
         default_alpn.iter().map(|s| s.to_string()).collect()
@@ -162,6 +170,20 @@ pub async fn wrap(
         .server_name
         .clone()
         .unwrap_or_else(|| server_host.to_string());
+    if opts.utls {
+        // Ordinary TLS node with a uTLS fingerprint: hand-written
+        // TLS 1.3 client with the profile-shaped ClientHello.
+        let fingerprint = match &opts.fingerprint {
+            Some(name) => crate::tls_reality::Fingerprint::parse(name)?,
+            None => crate::tls_reality::Fingerprint::Chrome,
+        };
+        let params = crate::tls_reality::HandTlsParams {
+            fingerprint,
+            reality: None,
+            insecure: opts.insecure,
+        };
+        return crate::tls_reality::connect(stream, &sni, &alpn, &params).await;
+    }
     let config = client_config(&alpn, opts.insecure);
     let connector = tokio_rustls::TlsConnector::from(config);
     let server_name = ServerName::try_from(sni.clone())
@@ -215,4 +237,16 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+/// `check`-time validation: unknown uTLS fingerprints fail loudly.
+pub fn validate_tls_fingerprints(cfg: &crate::config::Config) -> Result<(), BoxErr> {
+    for o in &cfg.outbounds {
+        let opts = TlsOptions::from_outbound(o);
+        if let Some(name) = &opts.fingerprint {
+            crate::tls_reality::Fingerprint::parse(name)
+                .map_err(|e| format!("outbound {}: {e}", o.tag()))?;
+        }
+    }
+    Ok(())
 }

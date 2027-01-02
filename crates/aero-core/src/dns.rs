@@ -1,7 +1,9 @@
 //! DNS engine: rule-based server selection, FakeIP allocation with
-//! reverse lookup, predefined/reject actions, TTL rewrite, cache, and
-//! upstream UDP / DoH (https) / DoT (tls) servers, optionally via an
-//! outbound detour.
+//! reverse lookup (optionally persisted via cache_file.store_fakeip),
+//! predefined/reject actions, TTL rewrite, cache, hosts and dhcp
+//! servers, and upstream UDP / DoH (https) / DoT (tls) servers,
+//! optionally via an outbound detour.
+use crate::cache::{CacheStore, FakeIpState};
 use crate::config::{BoxErr, Config, RouteRule};
 use crate::outbound::Outbounds;
 use crate::router::{cidr_range, Router};
@@ -30,10 +32,17 @@ pub struct DnsServer {
     pub inet4_range: Option<String>,
     #[serde(default)]
     pub inet6_range: Option<String>,
+    /// DoH path (string) or hosts file path(s) (string | list).
     #[serde(default)]
-    pub path: Option<String>,
+    pub path: Option<serde_json::Value>,
     #[serde(default)]
     pub bind_interface: Option<String>,
+    /// dhcp: logical interface name for ubus (e.g. "wan").
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// hosts: {domain: ip | [ip, ...]} exact entries.
+    #[serde(default)]
+    pub predefined: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -95,23 +104,28 @@ pub fn qtype_from_name(s: &str) -> Option<u16> {
 struct FakeIp {
     v4_range: Option<(u32, u32)>,
     v6_range: Option<(u128, u128)>,
+    v4_range_str: Option<String>,
+    v6_range_str: Option<String>,
     next4: u32,
     next6: u128,
-    by_domain: HashMap<String, IpAddr>,
+    /// (domain, is_ipv6) -> ip; a domain holds A and AAAA at once.
+    by_domain: HashMap<(String, bool), IpAddr>,
     by_ip: HashMap<IpAddr, String>,
 }
 
 impl FakeIp {
-    fn allocate(&mut self, domain: &str, v6: bool) -> Option<IpAddr> {
+    /// Sequential allocation with wrap-around. Returns (ip, is_new);
+    /// is_new means the caller must persist mapping+pointer.
+    /// Wrapping onto an address still mapped evicts the old domain
+    /// (both directions), so reverse lookup never lies.
+    fn allocate(&mut self, domain: &str, v6: bool) -> Option<(IpAddr, bool)> {
         let key = domain.to_ascii_lowercase();
-        if let Some(ip) = self.by_domain.get(&key) {
-            if ip.is_ipv6() == v6 {
-                return Some(*ip);
-            }
+        if let Some(ip) = self.by_domain.get(&(key.clone(), v6)) {
+            return Some((*ip, false));
         }
         let ip = if v6 {
             let (start, end) = self.v6_range?;
-            if self.next6 == 0 {
+            if self.next6 == 0 || self.next6 < start + 1 || self.next6 > end {
                 self.next6 = start + 1;
             }
             let cur = self.next6;
@@ -119,16 +133,20 @@ impl FakeIp {
             IpAddr::V6(Ipv6Addr::from(cur))
         } else {
             let (start, end) = self.v4_range?;
-            if self.next4 == 0 {
+            if self.next4 == 0 || self.next4 < start + 1 || self.next4 > end {
                 self.next4 = start + 1;
             }
             let cur = self.next4;
             self.next4 = if cur >= end { start + 1 } else { cur + 1 };
             IpAddr::V4(Ipv4Addr::from(cur))
         };
-        self.by_domain.insert(key.clone(), ip);
-        self.by_ip.insert(ip, key);
-        Some(ip)
+        if let Some(old_domain) = self.by_ip.insert(ip, key.clone()) {
+            if old_domain != key {
+                self.by_domain.remove(&(old_domain, v6));
+            }
+        }
+        self.by_domain.insert((key, v6), ip);
+        Some((ip, true))
     }
     fn contains(&self, ip: IpAddr) -> bool {
         match ip {
@@ -142,6 +160,234 @@ impl FakeIp {
                 .unwrap_or(false),
         }
     }
+    fn snapshot(&self) -> FakeIpState {
+        let mut mappings: Vec<(String, String)> = self
+            .by_domain
+            .iter()
+            .map(|((domain, _), ip)| (domain.clone(), ip.to_string()))
+            .collect();
+        mappings.sort();
+        FakeIpState {
+            inet4_range: self.v4_range_str.clone(),
+            inet6_range: self.v6_range_str.clone(),
+            next4: (self.next4 != 0).then(|| IpAddr::V4(self.next4.into()).to_string()),
+            next6: (self.next6 != 0).then(|| IpAddr::V6(self.next6.into()).to_string()),
+            mappings,
+        }
+    }
+    /// Load persisted/imported state. Range mismatch resets (Go
+    /// behaviour); out-of-range mappings/pointers are dropped.
+    fn load_state(&mut self, state: &FakeIpState) -> usize {
+        let norm = |r: &Option<String>| r.as_deref().and_then(normalize_cidr);
+        if norm(&state.inet4_range) != norm(&self.v4_range_str)
+            || norm(&state.inet6_range) != norm(&self.v6_range_str)
+        {
+            eprintln!(
+                "[aero-core] fakeip cache range {:?}/{:?} != configured {:?}/{:?}; resetting mappings",
+                state.inet4_range, state.inet6_range, self.v4_range_str, self.v6_range_str
+            );
+            return 0;
+        }
+        let mut loaded = 0;
+        for (domain, ip) in &state.mappings {
+            let Ok(ip) = ip.parse::<IpAddr>() else { continue };
+            if !self.contains(ip) {
+                continue;
+            }
+            let key = domain.trim_end_matches('.').to_ascii_lowercase();
+            self.by_domain.insert((key.clone(), ip.is_ipv6()), ip);
+            self.by_ip.insert(ip, key);
+            loaded += 1;
+        }
+        if let Some(next) = state.next4.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+            if let IpAddr::V4(v4) = next {
+                if self.contains(next) {
+                    self.next4 = u32::from(v4);
+                }
+            }
+        }
+        if let Some(next) = state.next6.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+            if let IpAddr::V6(v6) = next {
+                if self.contains(next) {
+                    self.next6 = u128::from(v6);
+                }
+            }
+        }
+        loaded
+    }
+}
+
+pub fn normalize_cidr(cidr: &str) -> Option<String> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let ip: IpAddr = addr.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok()?;
+    let (start, _) = cidr_range(cidr)?;
+    let _ = ip;
+    Some(format!("{start}/{prefix}"))
+}
+
+// ---- hosts server ----
+
+struct HostsFile {
+    path: String,
+    cache: Mutex<Option<(Instant, Option<std::time::SystemTime>, u64, HashMap<String, Vec<IpAddr>>)>>,
+}
+
+impl HostsFile {
+    fn lookup(&self, domain: &str) -> Vec<IpAddr> {
+        let mut guard = self.cache.lock().unwrap();
+        let fresh = guard
+            .as_ref()
+            .map(|(expiry, _, _, _)| *expiry > Instant::now())
+            .unwrap_or(false);
+        if !fresh {
+            let meta = std::fs::metadata(&self.path).ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let unchanged = guard
+                .as_ref()
+                .map(|(_, m, s, _)| *m == mtime && *s == size)
+                .unwrap_or(false);
+            if unchanged {
+                if let Some(entry) = guard.as_mut() {
+                    entry.0 = Instant::now() + Duration::from_secs(5);
+                }
+            } else {
+                let map = std::fs::read_to_string(&self.path)
+                    .map(|text| parse_hosts(&text))
+                    .unwrap_or_default();
+                *guard = Some((Instant::now() + Duration::from_secs(5), mtime, size, map));
+            }
+        }
+        guard
+            .as_ref()
+            .and_then(|(_, _, _, map)| map.get(domain).cloned())
+            .unwrap_or_default()
+    }
+}
+
+pub fn parse_hosts(text: &str) -> HashMap<String, Vec<IpAddr>> {
+    let mut map: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        let Some(first) = fields.next() else { continue };
+        let Ok(ip) = first.parse::<IpAddr>() else { continue };
+        for name in fields {
+            let key = name.trim_end_matches('.').to_ascii_lowercase();
+            if !key.is_empty() {
+                map.entry(key).or_default().push(ip);
+            }
+        }
+    }
+    map
+}
+
+pub struct Hosts {
+    files: Vec<HostsFile>,
+    predefined: HashMap<String, Vec<IpAddr>>,
+}
+
+impl Hosts {
+    fn from_server(server: &DnsServer) -> Hosts {
+        let mut paths: Vec<String> = Vec::new();
+        match &server.path {
+            Some(serde_json::Value::String(p)) => paths.push(p.clone()),
+            Some(serde_json::Value::Array(a)) => {
+                paths.extend(a.iter().filter_map(|v| v.as_str().map(String::from)))
+            }
+            _ => {}
+        }
+        if paths.is_empty() {
+            paths.push("/etc/hosts".to_string());
+        }
+        let mut predefined: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        if let Some(obj) = server.predefined.as_ref().and_then(|v| v.as_object()) {
+            for (domain, value) in obj {
+                let ips: Vec<IpAddr> = match value {
+                    serde_json::Value::String(s) => s.parse().into_iter().collect(),
+                    serde_json::Value::Array(a) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().and_then(|s| s.parse().ok()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !ips.is_empty() {
+                    predefined.insert(
+                        domain.trim_end_matches('.').to_ascii_lowercase(),
+                        ips,
+                    );
+                }
+            }
+        }
+        Hosts {
+            files: paths
+                .into_iter()
+                .map(|path| HostsFile {
+                    path,
+                    cache: Mutex::new(None),
+                })
+                .collect(),
+            predefined,
+        }
+    }
+    /// Exact match only (no suffix/wildcard), like Go hosts.
+    pub fn lookup(&self, domain: &str) -> Vec<IpAddr> {
+        let key = domain.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(ips) = self.predefined.get(&key) {
+            return ips.clone();
+        }
+        for file in &self.files {
+            let ips = file.lookup(&key);
+            if !ips.is_empty() {
+                return ips;
+            }
+        }
+        Vec::new()
+    }
+    pub fn preferred(&self, domain: &str) -> bool {
+        !self.lookup(domain).is_empty()
+    }
+}
+
+// ---- dhcp server discovery (no broadcast) ----
+
+/// nameserver lines from a resolv.conf-style file, loopback and
+/// unspecified filtered (on the router /etc/resolv.conf points at
+/// the local dnsmasq/aero itself — querying it would loop).
+pub fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for line in text.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or("");
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        if let Some(ip) = fields.next().and_then(|s| s.parse::<IpAddr>().ok()) {
+            if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// `ubus call network.interface.<name> status` JSON: "dns-server".
+pub fn parse_ubus_dns(text: &str) -> Vec<IpAddr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(servers) = value.get("dns-server").and_then(|v| v.as_array()) {
+        for s in servers {
+            if let Some(ip) = s.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                if !ip.is_loopback() && !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub struct DnsEngine {
@@ -151,16 +397,26 @@ pub struct DnsEngine {
     default_resolver: Option<String>,
     fakeip: Mutex<FakeIp>,
     cache: Mutex<HashMap<(String, u16), (Instant, Vec<u8>)>>,
+    hosts: HashMap<String, Hosts>,
+    dhcp_cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    cache_file: Arc<CacheStore>,
 }
 
 impl DnsEngine {
     pub fn new(cfg: &Config) -> Result<DnsEngine, BoxErr> {
+        Self::new_with_cache(cfg, CacheStore::open(cfg)?)
+    }
+
+    pub fn new_with_cache(cfg: &Config, cache_file: Arc<CacheStore>) -> Result<DnsEngine, BoxErr> {
         let mut servers = HashMap::new();
         let mut rules = Vec::new();
         let mut final_server = None;
+        let mut hosts = HashMap::new();
         let mut fakeip = FakeIp {
             v4_range: None,
             v6_range: None,
+            v4_range_str: None,
+            v6_range_str: None,
             next4: 0,
             next6: 0,
             by_domain: HashMap::new(),
@@ -175,13 +431,18 @@ impl DnsEngine {
                     if let Some(r) = &server.inet4_range {
                         if let Some((IpAddr::V4(s), IpAddr::V4(e))) = cidr_range(r) {
                             fakeip.v4_range = Some((u32::from(s), u32::from(e)));
+                            fakeip.v4_range_str = Some(r.clone());
                         }
                     }
                     if let Some(r) = &server.inet6_range {
                         if let Some((IpAddr::V6(s), IpAddr::V6(e))) = cidr_range(r) {
                             fakeip.v6_range = Some((u128::from(s), u128::from(e)));
+                            fakeip.v6_range_str = Some(r.clone());
                         }
                     }
+                }
+                if server.kind == "hosts" {
+                    hosts.insert(tag.clone(), Hosts::from_server(&server));
                 }
                 servers.insert(tag, server);
             }
@@ -191,6 +452,17 @@ impl DnsEngine {
                 rules.push(rule);
             }
             final_server = dns.final_server.clone();
+        }
+        // FakeIP persistence: cache_file.enabled && store_fakeip.
+        // State may come from our sidecar or the one-time Go bbolt
+        // import (cache.rs); either way mappings survive restart.
+        if cache_file.store_fakeip() {
+            if let Some(state) = cache_file.fakeip_state() {
+                let loaded = fakeip.load_state(&state);
+                if loaded > 0 {
+                    eprintln!("[aero-core] fakeip: restored {loaded} mapping(s) from cache");
+                }
+            }
         }
         let default_resolver = cfg.route.as_ref().and_then(|r| {
             r.default_domain_resolver.as_ref().and_then(|v| {
@@ -206,7 +478,88 @@ impl DnsEngine {
             default_resolver,
             fakeip: Mutex::new(fakeip),
             cache: Mutex::new(HashMap::new()),
+            hosts,
+            dhcp_cache: Mutex::new(HashMap::new()),
+            cache_file,
         })
+    }
+
+    /// preferred_by support: does this server prefer the domain?
+    /// Only hosts implements it (exact hit), like Go.
+    pub fn preferred_domain(&self, server_tag: &str, domain: &str) -> bool {
+        self.hosts
+            .get(server_tag)
+            .map(|h| h.preferred(domain))
+            .unwrap_or(false)
+    }
+
+    /// DHCP upstream discovery without sending any broadcast:
+    /// OpenWrt resolv.conf.auto first, then ubus interface status,
+    /// then /etc/resolv.conf (loopback filtered). Cached 30s.
+    fn dhcp_servers(&self, server: &DnsServer) -> Vec<IpAddr> {
+        let tag = server.tag.clone().unwrap_or_else(|| server.kind.clone());
+        {
+            let cache = self.dhcp_cache.lock().unwrap();
+            if let Some((expiry, servers)) = cache.get(&tag) {
+                if *expiry > Instant::now() && !servers.is_empty() {
+                    return servers.clone();
+                }
+            }
+        }
+        let mut found: Vec<IpAddr> = Vec::new();
+        for path in [
+            "/tmp/resolv.conf.auto",
+            "/tmp/resolv.conf.d/resolv.conf.auto",
+            "/etc/resolv.conf.auto",
+        ] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                found = parse_resolv_conf(&text)
+                    .into_iter()
+                    .filter(|ip| !self.is_fakeip(*ip))
+                    .collect();
+                if !found.is_empty() {
+                    break;
+                }
+            }
+        }
+        if found.is_empty() {
+            let iface = server.interface.as_deref().unwrap_or("wan");
+            // Interface name goes into a ubus object path; keep it to
+            // a conservative charset, never shell-interpreted.
+            if iface
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                let object = format!("network.interface.{iface}");
+                if let Ok(output) = std::process::Command::new("ubus")
+                    .args(["call", &object, "status"])
+                    .output()
+                {
+                    if output.status.success() {
+                        found = parse_ubus_dns(&String::from_utf8_lossy(&output.stdout))
+                            .into_iter()
+                            .filter(|ip| !self.is_fakeip(*ip))
+                            .collect();
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+                found = parse_resolv_conf(&text)
+                    .into_iter()
+                    .filter(|ip| !self.is_fakeip(*ip))
+                    .collect();
+            }
+        }
+        if !found.is_empty() {
+            eprintln!("[aero-core] dhcp dns ({tag}): using {found:?}");
+            self.dhcp_cache.lock().unwrap().insert(
+                tag,
+                (Instant::now() + Duration::from_secs(30), found.clone()),
+            );
+        }
+        found
     }
 
     pub fn fakeip_domain(&self, ip: IpAddr) -> Option<String> {
@@ -222,8 +575,57 @@ impl DnsEngine {
     }
 
     fn rule_matches(&self, rule: &DnsRule, router: &Router, domain: &str, qtype: u16) -> bool {
-        if !rule.rule.query_types().is_empty() && !rule.rule.query_types().contains(&qtype) {
+        self.route_rule_matches(&rule.rule, router, domain, qtype)
+    }
+
+    fn route_rule_matches(
+        &self,
+        rule: &RouteRule,
+        router: &Router,
+        domain: &str,
+        qtype: u16,
+    ) -> bool {
+        if rule.kind.as_deref() == Some("logical") || !rule.rules.is_empty() {
+            let is_and = rule.mode.as_deref() != Some("or");
+            let matched = if is_and {
+                rule.rules
+                    .iter()
+                    .all(|r| self.route_rule_matches(r, router, domain, qtype))
+            } else {
+                rule.rules
+                    .iter()
+                    .any(|r| self.route_rule_matches(r, router, domain, qtype))
+            };
+            return matched != rule.invert;
+        }
+        if !rule.query_types().is_empty() && !rule.query_types().contains(&qtype) {
             return false;
+        }
+        // preferred_by: at least one listed server must prefer this
+        // domain (hosts exact hit). Combined with any other
+        // conditions on the same rule (AND), like Go rule items.
+        if !rule.preferred_by.is_empty() {
+            let preferred = rule
+                .preferred_by
+                .iter()
+                .any(|tag| self.preferred_domain(tag, domain));
+            if !preferred {
+                return rule.invert;
+            }
+            let mut rest = rule.clone();
+            rest.preferred_by.clear();
+            rest.invert = false;
+            let has_other = !rest.domain.is_empty()
+                || !rest.domain_suffix.is_empty()
+                || !rest.domain_keyword.is_empty()
+                || !rest.domain_regex.is_empty()
+                || !rest.rule_set.is_empty()
+                || !rest.ip_cidr.is_empty()
+                || !rest.query_types().is_empty();
+            if !has_other {
+                return !rule.invert;
+            }
+            return self.route_rule_matches(&rest, router, domain, qtype) != rule.invert;
         }
         // Reuse route-rule matching with a synthetic destination.
         let mut dst = crate::router::Destination::new(domain, 53, "udp", "");
@@ -231,12 +633,12 @@ impl DnsEngine {
         dst.query_type = Some(qtype);
         // Rule-set conditions need query_type context: handle separately
         // when the rule is only rule_set based.
-        if !rule.rule.rule_set.is_empty()
-            && rule.rule.domain.is_empty()
-            && rule.rule.domain_suffix.is_empty()
-            && rule.rule.domain_regex.is_empty()
-            && rule.rule.domain_keyword.is_empty()
-            && rule.rule.rules.is_empty()
+        if !rule.rule_set.is_empty()
+            && rule.domain.is_empty()
+            && rule.domain_suffix.is_empty()
+            && rule.domain_regex.is_empty()
+            && rule.domain_keyword.is_empty()
+            && rule.rules.is_empty()
         {
             let ctx = MatchCtx {
                 domain: Some(domain),
@@ -247,16 +649,16 @@ impl DnsEngine {
                 network: Some("udp"),
                 query_type: Some(qtype),
             };
-            let matched = rule.rule.rule_set.iter().any(|tag| {
+            let matched = rule.rule_set.iter().any(|tag| {
                 router
                     .rule_sets
                     .get(tag)
                     .map(|s| s.matches(&ctx))
                     .unwrap_or(false)
             });
-            return matched != rule.rule.invert;
+            return matched != rule.invert;
         }
-        router.matches(&rule.rule, &dst)
+        router.matches(rule, &dst)
     }
 
     /// Handle one DNS query packet; returns response packet.
@@ -314,26 +716,62 @@ impl DnsEngine {
         let server = self.servers.get(tag)?;
         if server.kind == "fakeip" {
             let ttl = rule.rewrite_ttl.unwrap_or(60);
-            let mut fake = self.fakeip.lock().unwrap();
-            return match qtype {
-                1 => match fake.allocate(domain, false) {
-                    Some(IpAddr::V4(ip)) => Some(build_response(
-                        query,
-                        0,
-                        &[answer_record(1, ttl, &ip.octets())],
-                    )),
-                    _ => Some(build_response(query, 0, &[])),
-                },
-                28 => match fake.allocate(domain, true) {
-                    Some(IpAddr::V6(ip)) => Some(build_response(
-                        query,
-                        0,
-                        &[answer_record(28, ttl, &ip.octets())],
-                    )),
-                    _ => Some(build_response(query, 0, &[])),
-                },
+            let allocated = {
+                let mut fake = self.fakeip.lock().unwrap();
+                let allocated = match qtype {
+                    1 => fake.allocate(domain, false),
+                    28 => fake.allocate(domain, true),
+                    _ => None,
+                };
+                // Persist mapping + pointer in one atomic write
+                // before answering, so a restart (or crash) keeps
+                // this exact mapping.
+                if let Some((_, true)) = allocated {
+                    if self.cache_file.store_fakeip() {
+                        if let Err(e) = self.cache_file.save_fakeip(fake.snapshot()) {
+                            eprintln!("[aero-core] fakeip persist failed: {e}");
+                        }
+                    }
+                }
+                allocated
+            };
+            return match (qtype, allocated) {
+                (1, Some((IpAddr::V4(ip), _))) => Some(build_response(
+                    query,
+                    0,
+                    &[answer_record(1, ttl, &ip.octets())],
+                )),
+                (28, Some((IpAddr::V6(ip), _))) => Some(build_response(
+                    query,
+                    0,
+                    &[answer_record(28, ttl, &ip.octets())],
+                )),
                 _ => Some(build_response(query, 0, &[])),
             };
+        }
+        if server.kind == "hosts" {
+            // Exact match; miss (or non-address qtype) is NXDOMAIN,
+            // name present without the asked family is NOERROR/empty
+            // — same as Go hosts transport. Pair with preferred_by
+            // so misses fall through to the next rule instead.
+            let ttl = rule.rewrite_ttl.unwrap_or(600);
+            let ips = self
+                .hosts
+                .get(tag)
+                .map(|h| h.lookup(domain))
+                .unwrap_or_default();
+            if ips.is_empty() || !matches!(qtype, 1 | 28) {
+                return Some(build_response(query, 3, &[])); // NXDOMAIN
+            }
+            let answers: Vec<Vec<u8>> = ips
+                .iter()
+                .filter_map(|ip| match (qtype, ip) {
+                    (1, IpAddr::V4(v4)) => Some(answer_record(1, ttl, &v4.octets())),
+                    (28, IpAddr::V6(v6)) => Some(answer_record(28, ttl, &v6.octets())),
+                    _ => None,
+                })
+                .collect();
+            return Some(build_response(query, 0, &answers));
         }
         let cache_key = (domain.to_ascii_lowercase(), qtype);
         if !rule.disable_cache {
@@ -377,6 +815,29 @@ impl DnsEngine {
         query: &[u8],
         outbounds: &Arc<Outbounds>,
     ) -> Result<Vec<u8>, BoxErr> {
+        if server.kind == "dhcp" {
+            // First version: discover upstreams from
+            // resolv.conf.auto / ubus (no DHCP broadcast), then
+            // plain UDP to each in turn.
+            let upstreams = self.dhcp_servers(server);
+            if upstreams.is_empty() {
+                return Err(
+                    "dhcp dns: no upstream found in resolv.conf.auto/ubus/resolv.conf".into(),
+                );
+            }
+            let mut last_err: Option<BoxErr> = None;
+            for ip in upstreams {
+                let mut synthetic = server.clone();
+                synthetic.kind = "udp".to_string();
+                synthetic.server = Some(ip.to_string());
+                synthetic.server_port = Some(server.server_port.unwrap_or(53));
+                match Box::pin(self.upstream(&synthetic, query, outbounds)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| "dhcp dns failed".into()));
+        }
         let host = server
             .server
             .clone()
@@ -469,7 +930,7 @@ impl DnsEngine {
             }
             "https" => {
                 let port = server.server_port.unwrap_or(443);
-                let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                let path = server.path.as_ref().and_then(|v| v.as_str()).unwrap_or("/dns-query").to_string();
                 let detour = server.detour.as_deref().unwrap_or("direct");
                 let stream = outbounds.dial_tcp(detour, &host, port).await?;
                 let mut tls = crate::clash::tls_connect(stream, &host).await?;
@@ -789,5 +1250,223 @@ mod tests {
         let resp = build_response(&q, 0, &[answer_record(1, 60, &[198, 18, 0, 1])]);
         assert_eq!(parse_first_a(&resp), Some("198.18.0.1".parse().unwrap()));
         assert_eq!(min_answer_ttl(&resp), Some(60));
+    }
+
+    // ---- batch C: hosts / dhcp / preferred_by / fakeip persistence ----
+
+    fn engine_cfg(extra_dns: &str, cache_json: &str) -> Config {
+        Config::parse(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+                "dns":{{{extra_dns}}},
+                "experimental":{{"cache_file":{cache_json}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hosts_preferred_by_and_nxdomain() {
+        let cfg = engine_cfg(
+            r#""servers":[
+                 {"type":"hosts","tag":"dns-hosts","predefined":{"router.lan":"10.10.10.1","dual.lan":["10.10.10.2","fd00::2"]}},
+                 {"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15"}],
+               "rules":[{"preferred_by":["dns-hosts"],"server":"dns-hosts"}],
+               "final":"dns-fakeip""#,
+            r#"{"enabled":false}"#,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+
+        // preferred hit -> hosts answer
+        let resp = engine
+            .handle(&query("router.lan", 1), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(parse_first_a(&resp), Some("10.10.10.1".parse().unwrap()));
+        // exact match only: subdomain is not preferred, falls to fakeip
+        let resp = engine
+            .handle(&query("www.router.lan", 1), &router, &outbounds)
+            .await
+            .unwrap();
+        let ip = parse_first_a(&resp).unwrap();
+        assert!(engine.is_fakeip(ip), "miss must fall through, got {ip}");
+        // dual-stack predefined
+        let resp = engine
+            .handle(&query("dual.lan", 28), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(parse_answers(&resp), vec!["fd00::2".parse::<IpAddr>().unwrap()]);
+        // name exists, no AAAA -> NOERROR empty (not NXDOMAIN)
+        let resp = engine
+            .handle(&query("router.lan", 28), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(resp[3] & 0x0f, 0);
+        assert!(parse_answers(&resp).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hosts_direct_miss_is_nxdomain() {
+        let cfg = engine_cfg(
+            r#""servers":[{"type":"hosts","tag":"dns-hosts","predefined":{"a.lan":"10.0.0.1"}}],
+               "final":"dns-hosts""#,
+            r#"{"enabled":false}"#,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        let resp = engine
+            .handle(&query("missing.lan", 1), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(resp[3] & 0x0f, 3, "hosts miss must be NXDOMAIN");
+        // hosts file parsing
+        let map = parse_hosts("# c\n10.0.0.1 NAS.lan nas # inline\nfd00::1 nas.lan\nbad line\n");
+        assert_eq!(map["nas.lan"].len(), 2);
+        assert_eq!(map["nas"].len(), 1);
+    }
+
+    #[test]
+    fn dhcp_discovery_parsers() {
+        let servers = parse_resolv_conf(
+            "nameserver 127.0.0.1\nnameserver 223.5.5.5\nsearch lan\nnameserver 223.5.5.5\nnameserver ::1\nnameserver 2400:3200::1\n",
+        );
+        assert_eq!(
+            servers,
+            vec![
+                "223.5.5.5".parse::<IpAddr>().unwrap(),
+                "2400:3200::1".parse::<IpAddr>().unwrap()
+            ],
+            "loopback filtered, deduped"
+        );
+        let servers = parse_ubus_dns(
+            r#"{"up":true,"dns-server":["192.168.2.1","127.0.0.1"],"dns-search":["lan"]}"#,
+        );
+        assert_eq!(servers, vec!["192.168.2.1".parse::<IpAddr>().unwrap()]);
+        assert!(parse_ubus_dns("not json").is_empty());
+    }
+
+    #[tokio::test]
+    async fn fakeip_persistence_restart_and_pointer() {
+        let dir = std::env::temp_dir().join(format!("aero-fakeip-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_json = format!(
+            r#"{{"enabled":true,"path":"{}/cache.db","store_fakeip":true}}"#,
+            dir.display()
+        );
+        let dns = r#""servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"}],
+                     "final":"dns-fakeip""#;
+        let cfg = engine_cfg(dns, &cache_json);
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let a1 = parse_first_a(
+            &engine.handle(&query("example.com", 1), &router, &outbounds).await.unwrap(),
+        )
+        .unwrap();
+        let aaaa1 = parse_answers(
+            &engine.handle(&query("example.com", 28), &router, &outbounds).await.unwrap(),
+        );
+        assert_eq!(a1, "198.18.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(aaaa1, vec!["2001:2::1".parse::<IpAddr>().unwrap()]);
+        drop(engine);
+
+        // Restart: same mappings, pointer advanced (next new domain
+        // gets .2, not a reused .1), reverse lookup intact.
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let a2 = parse_first_a(
+            &engine.handle(&query("example.com", 1), &router, &outbounds).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(a2, a1, "mapping must survive restart");
+        assert_eq!(engine.fakeip_domain(a1).as_deref(), Some("example.com"));
+        let b = parse_first_a(
+            &engine.handle(&query("other.org", 1), &router, &outbounds).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b, "198.18.0.2".parse::<IpAddr>().unwrap(), "pointer must persist");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fakeip_wrap_evicts_oldest() {
+        let cfg = engine_cfg(
+            r#""servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/30"}],
+               "final":"dns-fakeip""#,
+            r#"{"enabled":false}"#,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        let mut alloc = |domain: &'static str| {
+            let engine = &engine;
+            let router = &router;
+            let outbounds = &outbounds;
+            async move {
+                parse_first_a(
+                    &engine.handle(&query(domain, 1), router, outbounds).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        assert_eq!(alloc("a.example").await, "198.18.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(alloc("b.example").await, "198.18.0.2".parse::<IpAddr>().unwrap());
+        assert_eq!(alloc("c.example").await, "198.18.0.3".parse::<IpAddr>().unwrap());
+        // wrap to .1, evicting a.example both ways
+        assert_eq!(alloc("d.example").await, "198.18.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            engine.fakeip_domain("198.18.0.1".parse().unwrap()).as_deref(),
+            Some("d.example")
+        );
+        // a.example is gone: reallocating takes the next pointer (.2)
+        assert_eq!(alloc("a.example").await, "198.18.0.2".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn fakeip_imported_go_mapping_reused() {
+        // One-time bbolt import feeds FakeIP: example.com keeps its
+        // Go-assigned 198.18.0.2, new domains resume after the
+        // reserved window (next = 198.18.0.11).
+        let dir = std::env::temp_dir().join(format!("aero-fakeip-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("cache.db"),
+            crate::cache::test_fixture::build_cache_db(),
+        )
+        .unwrap();
+        let cache_json = format!(
+            r#"{{"enabled":true,"path":"{}/cache.db","store_fakeip":true}}"#,
+            dir.display()
+        );
+        let cfg = engine_cfg(
+            r#""servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15"}],
+               "final":"dns-fakeip""#,
+            &cache_json,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        assert!(cache.imported_now);
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        let ip = parse_first_a(
+            &engine.handle(&query("example.com", 1), &router, &outbounds).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ip, "198.18.0.2".parse::<IpAddr>().unwrap());
+        let ip = parse_first_a(
+            &engine.handle(&query("new.example", 1), &router, &outbounds).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ip, "198.18.0.11".parse::<IpAddr>().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
