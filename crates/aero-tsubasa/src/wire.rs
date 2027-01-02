@@ -1,13 +1,19 @@
 //! Wire formats of PROTOCOL.md sections 3 (handshake), 4 (data packets)
 //! and 5 (frames and fields), restricted to what this client speaks:
-//! protocol version 2, no capabilities (so no post-quantum
-//! exchange, no stream layer, no short headers, no repairs-among-packets),
-//! one path (path 0), application data as DATA/FRAG frames carrying IP
-//! packets, and FEC generations decoded on receipt.
+//! protocol version 2, no capabilities by default (so no post-quantum
+//! exchange, no short headers, no repairs-among-packets); the stream
+//! layer's capability bit 3 is announced only when the node config
+//! opts in. One path (path 0), application data as DATA/FRAG frames
+//! carrying IP packets (plus STREAM frames when bit 3 negotiated),
+//! and FEC generations decoded on receipt.
 
 use crate::crypto;
 
 pub const PROTOCOL_VERSION: u8 = 2;
+/// Capability bit 3: the stream layer (STREAM frames, stripe repair).
+/// The only capability this client ever announces, and only when the
+/// node config sets `stream = "auto" | "require"`.
+pub const CAP_STREAM: u64 = 1 << 3;
 /// Handshake datagrams are 128..=280 bytes before obfuscation (section 3).
 pub const HANDSHAKE_MIN: usize = 128;
 pub const HANDSHAKE_MAX: usize = 280;
@@ -66,7 +72,10 @@ pub struct HandshakeInit {
 /// sealed under Expand(psk, "tsubasa-handshake-v1|" || ephC) with
 /// associated data ephC. Plaintext: timestamp u64 | fields | zero
 /// padding, at least 64 bytes; the whole datagram 128..=280 bytes.
-pub fn build_handshake_init(psk: &[u8; 32], timestamp: u64) -> HandshakeInit {
+/// `capabilities` is the announced capability set (kind 2 field,
+/// 8 bytes little-endian). Zero announces nothing and is
+/// byte-identical to the pre-stream client.
+pub fn build_handshake_init(psk: &[u8; 32], timestamp: u64, capabilities: u64) -> HandshakeInit {
     let secret = x25519_dalek::StaticSecret::from(crypto::random_bytes::<32>());
     let public = x25519_dalek::PublicKey::from(&secret);
     let eph_c = *public.as_bytes();
@@ -79,13 +88,15 @@ pub fn build_handshake_init(psk: &[u8; 32], timestamp: u64) -> HandshakeInit {
                 value: vec![PROTOCOL_VERSION, PROTOCOL_VERSION],
             },
             Field {
-                // capabilities: none. Bit 21 (report `came`) was
-                // tried in v0.12.2 and the real line timed out:
-                // without it the sender shrinks packets to 1220
-                // bytes (5.4), which survives the lossy path;
-                // larger datagrams apparently do not.
+                // Capabilities. Announcing changes peer behaviour:
+                // bit 21 (report `came`) was tried in v0.12.2 and
+                // the real line timed out (without it the sender
+                // shrinks packets to 1220 bytes, 5.4, which
+                // survives the lossy path). So this stays zero
+                // unless the node opted into the stream layer, and
+                // then carries bit 3 only.
                 kind: 2,
-                value: vec![0, 0, 0, 0, 0, 0, 0, 0],
+                value: capabilities.to_le_bytes().to_vec(),
             },
         ],
         &mut fields,
@@ -177,8 +188,9 @@ pub fn parse_handshake_response(
             capabilities |= (*b as u64) << (8 * i);
         }
     }
-    // Section 3.5 session keys. Capabilities in use are the intersection;
-    // we announced none, so the post-quantum chain never applies.
+    // Section 3.5 session keys. Capabilities in use are the
+    // intersection (the caller computes it); we announce at most
+    // bit 3, so the post-quantum chain never applies.
     let dh = init
         .eph_secret
         .diffie_hellman(&x25519_dalek::PublicKey::from(eph_s));
@@ -352,6 +364,12 @@ pub enum Frame {
     Nack {
         entries: Vec<(u32, u16, u8)>, // generation, have, try
     },
+    /// Stream-layer packet (long form): token names the stream
+    /// connection, data is one stream packet (see stream_wire).
+    Stream {
+        token: u32,
+        data: Vec<u8>,
+    },
     Unknown {
         kind: u8,
     },
@@ -487,6 +505,10 @@ pub fn decode_frame(buf: &[u8]) -> Option<Frame> {
             // = 1 + 4 + 2 + 2 + 4 = 13 bytes, coded[e] follows.
             coded: b[13..].to_vec(),
         },
+        frame_type::STREAM => Frame::Stream {
+            token: u32::from_be_bytes(b[3..7].try_into().ok()?),
+            data: b[7..].to_vec(),
+        },
         frame_type::NACK => {
             let mut entries = Vec::new();
             for i in 0..b[1] as usize {
@@ -614,6 +636,17 @@ pub fn encode_keepalive_frame(ask_report: bool) -> Vec<u8> {
     vec![frame_type::KEEPALIVE | if ask_report { 0x40 } else { 0 }]
 }
 
+/// STREAM long form: `0x0F | len u16be | token u32be | data[len]`.
+pub fn encode_stream_frame(token: u32, data: &[u8]) -> Vec<u8> {
+    debug_assert!(data.len() <= u16::MAX as usize);
+    let mut out = Vec::with_capacity(7 + data.len());
+    out.push(frame_type::STREAM);
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(&token.to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
 pub fn encode_probe_frame(round: u32, size: u16) -> Vec<u8> {
     let mut out = vec![frame_type::PROBE];
     out.extend_from_slice(&round.to_be_bytes());
@@ -712,7 +745,7 @@ mod tests {
     #[test]
     fn handshake_init_shape() {
         let psk = [9u8; 32];
-        let init = build_handshake_init(&psk, 1_700_000_000);
+        let init = build_handshake_init(&psk, 1_700_000_000, 0);
         assert!((HANDSHAKE_MIN..=HANDSHAKE_MAX).contains(&init.datagram.len()));
         assert_eq!(&init.datagram[..4], &[0, 0, 0, 0]);
         assert_eq!(&init.datagram[4..36], &init.eph_public);
@@ -732,6 +765,36 @@ mod tests {
         assert_eq!(fields[0].value, vec![2, 2]);
         assert_eq!(fields[1].kind, 2);
         assert_eq!(fields[1].value, vec![0; 8]); // no capabilities
+
+        // Opting into the stream layer announces bit 3 and nothing
+        // else; every other byte of the field layout is unchanged.
+        let init = build_handshake_init(&psk, 1_700_000_000, CAP_STREAM);
+        let mut info = b"tsubasa-handshake-v1|".to_vec();
+        info.extend_from_slice(&init.eph_public);
+        let key = crypto::expand32(&psk, &info);
+        let nonce: [u8; 12] = init.datagram[36..48].try_into().unwrap();
+        let pt = crypto::aead_open(&key, &nonce, &init.datagram[48..], &init.eph_public).unwrap();
+        let fields = parse_fields(&pt[8..]);
+        assert_eq!(fields[0].value, vec![2, 2]);
+        assert_eq!(fields[1].kind, 2);
+        assert_eq!(fields[1].value, CAP_STREAM.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn stream_frame_roundtrip() {
+        let frame = encode_stream_frame(0x8000_0001, b"stream-packet");
+        assert_eq!(frame[0], frame_type::STREAM);
+        assert_eq!(
+            decode_frame(&frame).unwrap(),
+            Frame::Stream {
+                token: 0x8000_0001,
+                data: b"stream-packet".to_vec()
+            }
+        );
+        // Padding after the frame is ignored (exact length rules).
+        let mut padded = frame.clone();
+        padded.resize(64, 0);
+        assert_eq!(decode_frame(&padded).unwrap(), decode_frame(&frame).unwrap());
     }
 
     #[test]

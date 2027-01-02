@@ -1,8 +1,17 @@
 //! Client: config validation, the UDP session task, and TCP forwarding
 //! over a userspace stack (smoltcp) whose IP packets ride DATA frames.
+//! With `stream = "auto" | "require"` in the node config, TCP instead
+//! rides the stream layer (capability bit 3, STREAM frames, stripe
+//! repair); `auto` falls back to the IP path, UDP always uses it.
 
 use crate::crypto;
 use crate::fec::{FecDecoder, FecEncoder};
+use crate::stream_conn::{
+    Action as StreamAction, Config as StreamConfig, Frame as StreamFrame, PathView, SentFrame,
+    SentKind, StreamConn,
+};
+use crate::stream_stripe::{LossShare, PathCaps, RepairSymbol, StripeReceiver, StripeSender};
+use crate::stream_wire;
 use crate::wire::{self, field_tag, DecodedPacket, Field, Frame};
 use crate::Error;
 use sha2::{Digest, Sha256};
@@ -42,6 +51,31 @@ pub struct NodeConfig {
     pub also: Vec<String>,
     pub ports: Vec<u16>,
     pub via: String,
+    /// Stream layer mode: "" or "off" (default, IP-packet tunnel
+    /// only, byte-identical to before), "auto" (announce capability
+    /// bit 3, use streams when negotiated, fall back to IP), or
+    /// "require" (announce bit 3, fail rather than fall back).
+    pub stream: String,
+}
+
+/// Stream layer mode for a node (see `NodeConfig::stream`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamMode {
+    #[default]
+    Off,
+    Auto,
+    Require,
+}
+
+impl StreamMode {
+    /// Capabilities announced in the handshake for this mode. Off
+    /// announces nothing; auto/require announce bit 3 only.
+    fn announced_capabilities(self) -> u64 {
+        match self {
+            StreamMode::Off => 0,
+            StreamMode::Auto | StreamMode::Require => wire::CAP_STREAM,
+        }
+    }
 }
 
 /// A node config this client can actually run.
@@ -54,6 +88,7 @@ pub struct Validated {
     pub inner: Ipv4Addr,
     pub prefix_len: u8,
     pub gateway: Ipv4Addr,
+    pub stream: StreamMode,
 }
 
 fn lower(s: &str) -> String {
@@ -134,6 +169,17 @@ pub fn validate(cfg: &NodeConfig) -> Result<Validated, Error> {
                 .into(),
         );
     }
+    let stream = match lower(&cfg.stream).as_str() {
+        "" | "off" => StreamMode::Off,
+        "auto" => StreamMode::Auto,
+        "require" => StreamMode::Require,
+        other => {
+            return Err(format!(
+                "tsubasa outbound: bad stream {other:?}: want \"off\", \"auto\" or \"require\""
+            )
+            .into())
+        }
+    };
     let (inner, prefix_len, gateway) = parse_inner(&cfg.ip, &cfg.password, &cfg.server, cfg.inner_offset)?;
     Ok(Validated {
         server: cfg.server.trim().to_string(),
@@ -143,6 +189,7 @@ pub fn validate(cfg: &NodeConfig) -> Result<Validated, Error> {
         inner,
         prefix_len,
         gateway,
+        stream,
     })
 }
 
@@ -228,7 +275,16 @@ fn parse_inner(ip: &str, password: &str, server: &str, inner_offset: u32) -> Res
 
 enum Cmd {
     Dial {
-        dst: SocketAddrV4,
+        /// Original host as given by the caller (domain names are
+        /// passed through to the server on the stream path).
+        host: String,
+        port: u16,
+        /// Pre-resolved IPv4 for the IP-packet path / auto fallback,
+        /// when local resolution produced a usable address.
+        dst: Option<SocketAddrV4>,
+        /// Why there is no usable `dst`, for the error if the IP
+        /// path ends up being the one taken.
+        resolve_err: Option<String>,
         reply: oneshot::Sender<Result<ConnStream, Error>>,
     },
     UdpOpen {
@@ -274,7 +330,7 @@ impl ClientStats {
 pub struct ConnStream {
     id: u64,
     cmd: mpsc::UnboundedSender<Cmd>,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     read_buf: VecDeque<u8>,
     flow: Arc<FlowControl>,
     write_closed: bool,
@@ -296,7 +352,13 @@ impl AsyncRead for ConnStream {
     ) -> Poll<std::io::Result<()>> {
         if self.read_buf.is_empty() {
             match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => { self.stats.down_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed); self.read_buf.extend(chunk) }
+                Poll::Ready(Some(Ok(chunk))) => { self.stats.down_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed); self.read_buf.extend(chunk) }
+                Poll::Ready(Some(Err(message))) => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        message,
+                    )))
+                }
                 Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
                 Poll::Pending => return Poll::Pending,
             }
@@ -407,6 +469,7 @@ impl Drop for UdpSession {
 pub struct Client {
     cmd: mpsc::UnboundedSender<Cmd>,
     stats: Arc<ClientStats>,
+    stream_mode: StreamMode,
 }
 
 impl Client {
@@ -426,10 +489,15 @@ impl Client {
         let server_addr = resolve_server(&validated.server, validated.server_port).await?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(ClientStats::default());
+        let stream_mode = validated.stream;
         let mut task = Task::new(validated, psk, server_addr, cmd_tx.clone());
         task.stats = stats.clone();
         tokio::spawn(task.run(cmd_rx));
-        Ok(Client { cmd: cmd_tx, stats })
+        Ok(Client {
+            cmd: cmd_tx,
+            stats,
+            stream_mode,
+        })
     }
 
     /// Test-only: in-memory wire instead of UDP (sandbox forbids
@@ -444,11 +512,16 @@ impl Client {
     ) -> Client {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let stats = Arc::new(ClientStats::default());
+        let stream_mode = validated.stream;
         let mut task = Task::new(validated, psk, server_addr, cmd_tx.clone());
         task.memory_wire = Some((tx, rx));
         task.stats = stats.clone();
         tokio::spawn(task.run(cmd_rx));
-        Client { cmd: cmd_tx, stats }
+        Client {
+            cmd: cmd_tx,
+            stats,
+            stream_mode,
+        }
     }
 
     pub fn stats(&self) -> (u64, usize, u64, u64) { self.stats.snapshot() }
@@ -468,16 +541,74 @@ impl Client {
     }
 
     /// Dial a TCP connection to host:port through the tunnel.
-    /// Domain names are resolved locally (the IP-packet tunnel has no
-    /// server-side name resolution, unlike the stream layer); a
-    /// FakeIP-range result is an explicit error, not a silent send
-    /// into the tunnel.
+    ///
+    /// With the stream layer off this is the IP-packet tunnel: the
+    /// name is resolved locally and a FakeIP-range result is an
+    /// explicit error, not a silent send into the tunnel. With
+    /// `stream = "auto" | "require"` and capability bit 3 negotiated,
+    /// the original host name is passed to the server to dial; the
+    /// locally resolved IPv4 (when usable) is kept for the IP path /
+    /// auto fallback, and a name that only resolves to FakeIP (or
+    /// not at all locally) can still be dialed by the server.
+    ///
+    /// Stream-path semantics: `Ok` means the OPEN was queued, not
+    /// that the target accepted; a refused target surfaces as a
+    /// reset/EOF on the first read (the IP path instead errors here
+    /// when the inner TCP connect is refused).
     pub async fn dial(&self, host: &str, port: u16) -> Result<ConnStream, Error> {
-        let dst = resolve_destination(host, port).await?;
+        let (dst, resolve_err) = match resolve_destination(host, port).await {
+            Ok(dst) => (Some(dst), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if self.stream_mode == StreamMode::Off {
+            if let Some(message) = resolve_err {
+                return Err(message.into());
+            }
+        }
+        self.dial_cmd(host, port, dst, resolve_err).await
+    }
+
+    /// Dial `host:port`, with `fallback` as the pre-resolved IPv4
+    /// for the IP-packet path / auto fallback (callers with their
+    /// own DNS, e.g. aero-core's kernel resolver, pass the address
+    /// they resolved while keeping the original name for the stream
+    /// path's server-side dial).
+    pub async fn dial_target(
+        &self,
+        host: &str,
+        fallback: Option<Ipv4Addr>,
+        port: u16,
+    ) -> Result<ConnStream, Error> {
+        let dst = fallback.map(|ip| SocketAddrV4::new(ip, port));
+        let resolve_err = if dst.is_none() {
+            Some(format!(
+                "tsubasa dial {host}:{port}: no IPv4 address for the IP-packet path"
+            ))
+        } else {
+            None
+        };
+        if self.stream_mode == StreamMode::Off {
+            if let Some(message) = resolve_err {
+                return Err(message.into());
+            }
+        }
+        self.dial_cmd(host, port, dst, resolve_err).await
+    }
+
+    async fn dial_cmd(
+        &self,
+        host: &str,
+        port: u16,
+        dst: Option<SocketAddrV4>,
+        resolve_err: Option<String>,
+    ) -> Result<ConnStream, Error> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd
             .send(Cmd::Dial {
+                host: host.to_string(),
+                port,
                 dst,
+                resolve_err,
                 reply: reply_tx,
             })
             .map_err(|_| "tsubasa client task gone")?;
@@ -560,6 +691,12 @@ const FEC_FLUSH_AFTER: Duration = Duration::from_millis(100);
 /// sender cuts its window before the repair can arrive.
 const REORDER_DEADLINE: Duration = Duration::from_millis(60);
 const REORDER_MAX_BUFFERED: usize = 4096;
+/// Stream-layer inflight cap (sent own bytes not yet acked by
+/// TALLY). The stream state machine has its own flow-control
+/// windows; this bounds bursts into the UDP socket on slow paths
+/// until path-rate estimation (stream_cc) is wired in. Repairs are
+/// exempt: they are what unblocks acks.
+const STREAM_INFLIGHT_CAP: usize = 2 * 1024 * 1024;
 
 struct VirtDevice {
     rx: VecDeque<Vec<u8>>,
@@ -608,18 +745,155 @@ struct UdpSess {
 }
 
 struct Conn {
-    handle: SocketHandle,
-    to_app: Option<mpsc::Sender<Vec<u8>>>,
+    backend: Backend,
+    to_app: Option<mpsc::Sender<Result<Vec<u8>, String>>>,
     pending_out: Option<Vec<u8>>,
+    /// Stream Deliver held in `pending_out`, not yet confirmed to
+    /// the stream state machine via `app_read` (backpressure: the
+    /// receive window does not advance until the app takes it).
+    pending_deliver_len: usize,
+    pending_eof: bool,
+    pending_error: Option<String>,
     inbox: VecDeque<Vec<u8>>,
     flow: Arc<FlowControl>,
     reply: Option<oneshot::Sender<Result<ConnStream, Error>>>,
     stream: Option<ConnStream>,
-    dst: SocketAddrV4,
+    /// Original host (domain names go to the server on the stream
+    /// path) and the pre-resolved IPv4 for the IP path / fallback.
+    host: String,
+    port: u16,
+    dst: Option<SocketAddrV4>,
+    resolve_err: Option<String>,
+    /// Auto fallback already used / forced: next backend choice is
+    /// the IP path regardless of negotiation.
+    force_ip: bool,
     close_write: bool,
     dropped: bool,
     drop_deadline: Option<Instant>,
     connect_deadline: Instant,
+}
+
+enum Backend {
+    /// Auto/require dial waiting for the session handshake to learn
+    /// whether bit 3 negotiated. No IP socket yet: a SYN must not
+    /// leave before the backend is chosen (double dial).
+    Pending,
+    Ip {
+        handle: SocketHandle,
+    },
+    Stream {
+        stream_id: u64,
+        /// OPEN acked by TALLY, or data/EOF received from the peer:
+        /// the stream is proven, auto fallback is over.
+        established: bool,
+        received_data: bool,
+        /// Application bytes actually packetized onto the wire.
+        /// Auto fallback requires this to be zero.
+        sent_data: u64,
+        /// Copy of bytes handed to the stream state machine while
+        /// `sent_data == 0`, replayed into the IP connection on
+        /// fallback. Bounded; overflow clears `shadow_complete`.
+        shadow: VecDeque<u8>,
+        shadow_complete: bool,
+        opened_at: Instant,
+        fin_queued: bool,
+    },
+}
+
+impl Conn {
+    fn ip_handle(&self) -> Option<SocketHandle> {
+        match self.backend {
+            Backend::Ip { handle } => Some(handle),
+            _ => None,
+        }
+    }
+    fn stream_id(&self) -> Option<u64> {
+        match self.backend {
+            Backend::Stream { stream_id, .. } => Some(stream_id),
+            _ => None,
+        }
+    }
+    /// Bytes the app has queued that have not left this client on
+    /// either backend (for flow-control accounting on fallback).
+    fn dst_label(&self) -> String {
+        match self.dst {
+            Some(dst) => dst.to_string(),
+            None => format!("{}:{}", self.host, self.port),
+        }
+    }
+}
+
+/// One stream-layer connection (per session): the StreamConn state
+/// machine plus stripe sender/receiver and the tally bookkeeping
+/// that glues them to the tunnel session.
+struct StreamSession {
+    token: u32,
+    conn: StreamConn,
+    sender: StripeSender,
+    receiver: StripeReceiver,
+    next_pn: u64,
+    /// Sent own packets not yet acked by TALLY, by packet number.
+    /// Removal from this map is the exactly-once ack ledger.
+    sent: BTreeMap<u64, SentPacket>,
+    inflight_bytes: usize,
+    loss: LossShare,
+    report_pending: bool,
+    report_repeats_left: usize,
+    next_report_repeat: Option<Instant>,
+    last_member_at: Option<Instant>,
+    /// TALLY `settled` we report: monotonic; below it we no longer
+    /// wait for missing packets (repair may still rebuild them,
+    /// and the receiver store dedups by packet number).
+    recv_settled: u64,
+    gap_since: Option<Instant>,
+    last_tally: (u64, u64, u64), // largest, settled, next
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    probe_pending: bool,
+}
+
+struct SentPacket {
+    frames: Vec<SentFrame>,
+    bytes: usize,
+    at: Instant,
+}
+
+impl StreamSession {
+    fn new() -> StreamSession {
+        // Token: highest bit set, last byte nonzero and (per
+        // connection) unique within this session; each lane has its
+        // own session/socket, so the token scope is this session.
+        let mut raw = crypto::random_bytes::<4>();
+        raw[0] |= 0x80;
+        if raw[3] == 0 {
+            raw[3] = 1;
+        }
+        // Local-policy loss prior: the router path is lossy, so
+        // tail repair supply starts generous and adapts from TALLY
+        // settled ranges.
+        let mut loss = LossShare::new();
+        loss.remember(0.05);
+        StreamSession {
+            token: u32::from_be_bytes(raw),
+            conn: StreamConn::new(StreamConfig::default()),
+            sender: StripeSender::new(),
+            receiver: StripeReceiver::new(crate::stream_conn::DEFAULT_CONN_WINDOW),
+            next_pn: 1,
+            sent: BTreeMap::new(),
+            inflight_bytes: 0,
+            loss,
+            report_pending: false,
+            report_repeats_left: 0,
+            next_report_repeat: None,
+            last_member_at: None,
+            recv_settled: 1,
+            gap_since: None,
+            last_tally: (0, 0, 0),
+            srtt_ms: 0.0,
+            rttvar_ms: 0.0,
+            probe_pending: false,
+        }
+    }
 }
 
 /// The session's datagram socket. The memory variant exists only for
@@ -684,6 +958,8 @@ impl WireSocket {
 struct Session {
     udp: WireSocket,
     session_id: u32,
+    /// Announced ∩ peer-announced capabilities.
+    negotiated_capabilities: u64,
     key_c2s: [u8; 32],
     key_s2c: [u8; 32],
     counter: u64,
@@ -760,6 +1036,7 @@ struct Task {
     device: VirtDevice,
     sockets: SocketSet<'static>,
     conns: HashMap<u64, Conn>,
+    stream: Option<StreamSession>,
     udp_sessions: HashMap<u64, UdpSess>,
     next_conn_id: u64,
     stats: Arc<ClientStats>,
@@ -811,6 +1088,7 @@ impl Task {
             device,
             sockets: SocketSet::new(Vec::new()),
             conns: HashMap::new(),
+            stream: None,
             udp_sessions: HashMap::new(),
             next_conn_id: 1,
             stats: Arc::new(ClientStats::default()),
@@ -833,6 +1111,10 @@ impl Task {
 
     fn now(&self) -> SmolInstant {
         SmolInstant::from_millis(self.epoch.elapsed().as_millis() as i64)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -864,6 +1146,7 @@ impl Task {
                                     // arriving, not after it.
                                     if i % 8 == 7 {
                                         self.service_stack().await;
+                                        self.service_stream().await;
                                     }
                                 }
                                 None => break,
@@ -875,6 +1158,7 @@ impl Task {
             }
             self.timers().await;
             self.service_stack().await;
+            self.service_stream().await;
         }
     }
 
@@ -894,6 +1178,30 @@ impl Task {
         if let Some(delay) = self.iface.poll_delay(self.now(), &self.sockets) {
             let d = Duration::from_micros(delay.total_micros());
             timeout = timeout.min(d.max(Duration::from_millis(1)));
+        }
+        if let Some(stream) = &self.stream {
+            // ack_delay (5ms) / PTO / stopped-reset deadlines from
+            // the state machine, stripe quiet-close, report repeats
+            // and stream-open fallback deadlines.
+            let now_ms = self.now_ms();
+            if let Some(deadline) = stream.conn.next_deadline_ms(now_ms) {
+                timeout = timeout.min(
+                    Duration::from_millis(deadline.saturating_sub(now_ms))
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            if stream.sender.open_first().is_some() || stream.report_pending {
+                timeout = timeout.min(Duration::from_millis(3));
+            }
+            if let Some(at) = stream.next_report_repeat {
+                timeout = timeout.min(
+                    at.saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1)),
+                );
+            }
+            if stream.conn.has_unsent() {
+                timeout = timeout.min(Duration::from_millis(1));
+            }
         }
         timeout
     }
@@ -930,10 +1238,17 @@ impl Task {
 
     fn handle_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Dial { dst, reply } => {
+            Cmd::Dial {
+                host,
+                port,
+                dst,
+                resolve_err,
+                reply,
+            } => {
                 let id = self.next_conn_id;
                 self.next_conn_id += 1;
-                let (to_app_tx, to_app_rx) = mpsc::channel::<Vec<u8>>(64);
+                let (to_app_tx, to_app_rx) =
+                    mpsc::channel::<Result<Vec<u8>, String>>(64);
                 let flow = Arc::new(FlowControl {
                     buffered: AtomicUsize::new(0),
                     waker: Mutex::new(None),
@@ -949,55 +1264,39 @@ impl Task {
                     flow: flow.clone(),
                     write_closed: false,
                 };
-                // Window scaling: smoltcp derives the RFC 1323
-                // shift from the rx buffer size (2MiB -> shift 6)
-                // and advertises it in the SYN; Cubic keeps the
-                // in-flight burst sane on lossy paths. 64KiB
-                // capped downloads at ~145KB/s on the 600ms router
-                // path (real-machine finding).
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0u8; 2 * 1024 * 1024]),
-                    tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
-                );
-                socket.set_congestion_control(tcp::CongestionControl::Reno);
-                let handle = self.sockets.add(socket);
-                let local_port = self.alloc_local_port();
-                let connect_result = {
-                    let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-                    socket.set_nagle_enabled(false);
-                    socket.set_ack_delay(None);
-                    let cx = self.iface.context();
-                    socket.connect(
-                        cx,
-                        IpEndpoint::new(
-                            IpAddress::Ipv4(Ipv4Address::from(dst.ip().octets())),
-                            dst.port(),
-                        ),
-                        local_port,
-                    )
-                };
-                if let Err(e) = connect_result {
-                    self.sockets.remove(handle);
-                    let _ = reply.send(Err(format!("tsubasa dial {dst}: {e}").into()));
-                    return;
-                }
                 self.conns.insert(
                     id,
                     Conn {
-                        handle,
+                        backend: Backend::Pending,
                         to_app: Some(to_app_tx),
                         pending_out: None,
+                        pending_deliver_len: 0,
+                        pending_eof: false,
+                        pending_error: None,
                         inbox: VecDeque::new(),
                         flow,
                         reply: Some(reply),
                         stream: Some(stream),
+                        host,
+                        port,
                         dst,
+                        resolve_err,
+                        force_ip: false,
                         close_write: false,
                         dropped: false,
                         drop_deadline: None,
                         connect_deadline: Instant::now() + Duration::from_secs(20),
                     },
                 );
+                // Off: the IP path starts immediately, exactly as
+                // before (SYN queues behind the handshake).
+                // Auto/require with a live session: choose now.
+                // Auto/require without one: stay Pending until the
+                // handshake negotiates (timers start it because a
+                // reply is outstanding).
+                if self.cfg.stream == StreamMode::Off || self.session.is_some() {
+                    self.choose_backend(id);
+                }
             }
             Cmd::UdpOpen { reply } => {
                 let id = self.next_conn_id;
@@ -1058,6 +1357,279 @@ impl Task {
         }
     }
 
+    // ------------------------------------------------------- backends
+
+    /// Pick IP vs stream for a Pending conn. Called at dial time
+    /// (off mode, or session already up) and for every Pending conn
+    /// when a session is established.
+    fn choose_backend(&mut self, id: u64) {
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        if !matches!(conn.backend, Backend::Pending) || conn.dropped {
+            return;
+        }
+        let negotiated_stream = self
+            .session
+            .as_ref()
+            .map(|s| s.negotiated_capabilities & wire::CAP_STREAM != 0)
+            .unwrap_or(false);
+        match self.cfg.stream {
+            StreamMode::Off => self.start_ip(id),
+            StreamMode::Auto => {
+                if negotiated_stream && !conn.force_ip {
+                    self.start_stream(id);
+                } else {
+                    if self.session.is_some() && !negotiated_stream {
+                        eprintln!(
+                            "[aero-tsubasa] stream auto: peer did not negotiate                              capability bit 3, dialing {} over IP",
+                            conn.dst_label()
+                        );
+                    }
+                    self.start_ip(id);
+                }
+            }
+            StreamMode::Require => {
+                if negotiated_stream {
+                    self.start_stream(id);
+                } else if self.session.is_some() {
+                    let label = conn.dst_label();
+                    self.fail_conn(
+                        id,
+                        &format!(
+                            "tsubasa dial {label}: stream=require but the peer                              did not negotiate capability bit 3"
+                        ),
+                    );
+                }
+                // No session yet: stay Pending; the handshake
+                // outcome decides (fail_pending_dials on timeout).
+            }
+        }
+    }
+
+    /// Start the IP-packet backend: smoltcp socket, SYN queued into
+    /// the device (and behind the handshake if needed).
+    fn start_ip(&mut self, id: u64) {
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        let Some(dst) = conn.dst else {
+            let message = conn
+                .resolve_err
+                .clone()
+                .unwrap_or_else(|| format!("tsubasa dial {}: no IPv4 address", conn.dst_label()));
+            self.fail_conn(id, &message);
+            return;
+        };
+        // Window scaling: smoltcp derives the RFC 1323 shift from
+        // the rx buffer size (2MiB -> shift 6) and advertises it in
+        // the SYN; Cubic keeps the in-flight burst sane on lossy
+        // paths. 64KiB capped downloads at ~145KB/s on the 600ms
+        // router path (real-machine finding).
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 2 * 1024 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 1024 * 1024]),
+        );
+        socket.set_congestion_control(tcp::CongestionControl::Reno);
+        let handle = self.sockets.add(socket);
+        let local_port = self.alloc_local_port();
+        let connect_result = {
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+            socket.set_nagle_enabled(false);
+            socket.set_ack_delay(None);
+            let cx = self.iface.context();
+            socket.connect(
+                cx,
+                IpEndpoint::new(
+                    IpAddress::Ipv4(Ipv4Address::from(dst.ip().octets())),
+                    dst.port(),
+                ),
+                local_port,
+            )
+        };
+        if let Err(e) = connect_result {
+            self.sockets.remove(handle);
+            self.fail_conn(id, &format!("tsubasa dial {dst}: {e}"));
+            return;
+        }
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.backend = Backend::Ip { handle };
+            conn.connect_deadline = Instant::now() + Duration::from_secs(20);
+        }
+    }
+
+    /// Start the stream backend: OPEN with the original host name.
+    /// The dial reply resolves Ok once the OPEN is queued (upstream
+    /// semantics); target refusal surfaces on first read.
+    fn start_stream(&mut self, id: u64) {
+        if self.stream.is_none() {
+            self.stream = Some(StreamSession::new());
+        }
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        let addr = if conn.host.contains(':') && !conn.host.starts_with('[') {
+            format!("[{}]:{}", conn.host, conn.port)
+        } else {
+            format!("{}:{}", conn.host, conn.port)
+        };
+        let opened = self
+            .stream
+            .as_mut()
+            .unwrap()
+            .conn
+            .open(addr.as_bytes());
+        match opened {
+            Ok(stream_id) => {
+                let conn = self.conns.get_mut(&id).unwrap();
+                conn.backend = Backend::Stream {
+                    stream_id,
+                    established: false,
+                    received_data: false,
+                    sent_data: 0,
+                    shadow: VecDeque::new(),
+                    shadow_complete: true,
+                    opened_at: Instant::now(),
+                    fin_queued: false,
+                };
+                if let Some(reply) = conn.reply.take() {
+                    if let Some(stream) = conn.stream.take() {
+                        let _ = reply.send(Ok(stream));
+                    }
+                }
+            }
+            Err(e) => {
+                // Nothing went on the wire: auto may fall back.
+                eprintln!(
+                    "[aero-tsubasa] stream open {addr} failed locally ({e:?})"
+                );
+                if self.cfg.stream == StreamMode::Auto {
+                    self.fallback_to_ip(id, "stream open failed before sending");
+                } else {
+                    self.fail_conn(
+                        id,
+                        &format!("tsubasa dial {addr}: stream open failed ({e:?})"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Auto fallback to the IP path. Only when no application data
+    /// was sent on the stream and none was received: replaying
+    /// bytes the peer may already have would duplicate them at the
+    /// target. Returns false when fallback is not allowed.
+    fn fallback_to_ip(&mut self, id: u64, reason: &str) -> bool {
+        if self.cfg.stream != StreamMode::Auto {
+            return false;
+        }
+        let Some(conn) = self.conns.get(&id) else {
+            return false;
+        };
+        if conn.dst.is_none() || conn.force_ip {
+            return false;
+        }
+        let (stream_id, shadow) = match &conn.backend {
+            Backend::Pending => (None, VecDeque::new()),
+            Backend::Stream {
+                stream_id,
+                established,
+                received_data,
+                sent_data,
+                shadow,
+                shadow_complete,
+                ..
+            } => {
+                // `established` (OPEN packet acked) alone does not
+                // block fallback: no application data has moved.
+                let _ = established;
+                if *received_data || *sent_data > 0 || !shadow_complete {
+                    return false;
+                }
+                (Some(*stream_id), shadow.clone())
+            }
+            Backend::Ip { .. } => return false,
+        };
+        eprintln!(
+            "[aero-tsubasa] stream auto: falling back to IP for {} ({reason})",
+            conn.dst_label()
+        );
+        if let (Some(stream_id), Some(stream)) = (stream_id, &mut self.stream) {
+            stream
+                .conn
+                .reset(stream_id, crate::stream_conn::RESET_ENDED);
+        }
+        let conn = self.conns.get_mut(&id).unwrap();
+        conn.force_ip = true;
+        conn.backend = Backend::Pending;
+        conn.pending_out = None;
+        conn.pending_deliver_len = 0;
+        conn.pending_eof = false;
+        conn.pending_error = None;
+        if !shadow.is_empty() {
+            // Bytes written into the stream state machine but never
+            // packetized go back ahead of the inbox.
+            let mut inbox = VecDeque::new();
+            inbox.push_back(shadow.into_iter().collect::<Vec<u8>>());
+            inbox.extend(conn.inbox.drain(..));
+            conn.inbox = inbox;
+        }
+        self.start_ip(id);
+        true
+    }
+
+    /// Fail a conn: dial reply error if still pending, otherwise a
+    /// read error after any queued bytes. The conn is removed (its
+    /// ConnStream, if never handed out, drops and balances stats).
+    fn fail_conn(&mut self, id: u64, message: &str) {
+        if let Some(stream_id) = self.conns.get(&id).and_then(|c| c.stream_id()) {
+            if let Some(stream) = &mut self.stream {
+                stream
+                    .conn
+                    .reset(stream_id, crate::stream_conn::RESET_ENDED);
+            }
+        }
+        if let Some(mut conn) = self.conns.remove(&id) {
+            if let Some(handle) = conn.ip_handle() {
+                self.sockets.remove(handle);
+            }
+            if let Some(reply) = conn.reply.take() {
+                let _ = reply.send(Err(message.into()));
+                conn.stream = None;
+            } else if let Some(to_app) = &conn.to_app {
+                // Best effort: queued data first is not possible on a
+                // full channel; the error still beats a silent EOF.
+                let _ = to_app.try_send(Err(message.to_string()));
+            }
+        }
+    }
+
+    /// Session is gone (silence, peer keepalive end, GONE, protocol
+    /// error): stream conns fail, except auto conns that sent and
+    /// received nothing, which fall back to IP (the SYN queues
+    /// behind the next handshake). IP conns keep their sockets;
+    /// their packets queue/retry as before.
+    fn drop_session(&mut self, reason: &str) {
+        self.session = None;
+        if let Some(mut stream) = self.stream.take() {
+            stream.conn.drop_conn(false);
+        }
+        let ids: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.stream_id().is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if !self.fallback_to_ip(id, reason) {
+                self.fail_conn(
+                    id,
+                    &format!("tsubasa stream connection lost ({reason})"),
+                );
+            }
+        }
+    }
+
     // ------------------------------------------------------------ timers
 
     async fn timers(&mut self) {
@@ -1080,7 +1652,7 @@ impl Task {
                     "[aero-tsubasa] session silent for {:?}, dropping it",
                     SESSION_DEAD_AFTER
                 );
-                self.session = None;
+                self.drop_session("session silent");
             }
         }
         if let Some(s) = &mut self.session {
@@ -1145,7 +1717,9 @@ impl Task {
             && self.handshake.is_none()
             && (!self.queued_packets.is_empty()
                 || !self.device.tx.is_empty()
-                || self.conns.values().any(|c| c.reply.is_some()))
+                || self.conns.values().any(|c| {
+                    c.reply.is_some() || matches!(c.backend, Backend::Pending)
+                }))
         {
             self.start_handshake().await;
         }
@@ -1181,7 +1755,9 @@ impl Task {
                 self.send_frame(&frame, &[], 0).await;
             }
         }
-        // Connect deadlines.
+        // Connect deadlines (Pending/IP dials still awaiting a
+        // reply; stream dials reply at OPEN and have their own
+        // open timeout in service_stream).
         let expired: Vec<u64> = self
             .conns
             .iter()
@@ -1189,29 +1765,27 @@ impl Task {
             .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            if let Some(conn) = self.conns.get_mut(&id) {
-                if let Some(reply) = conn.reply.take() {
-                    let _ = reply.send(Err(format!(
-                        "tsubasa dial {} timed out (TCP connect through tunnel)",
-                        conn.dst
-                    )
-                    .into()));
-                }
-                conn.stream = None;
-                conn.dropped = true;
-                conn.drop_deadline = Some(now + Duration::from_secs(5));
-            }
+            let label = self
+                .conns
+                .get(&id)
+                .map(|c| c.dst_label())
+                .unwrap_or_default();
+            self.fail_conn(
+                id,
+                &format!("tsubasa dial {label} timed out (connect through tunnel)"),
+            );
         }
     }
 
     fn fail_pending_dials(&mut self, message: &str) {
-        for conn in self.conns.values_mut() {
-            if let Some(reply) = conn.reply.take() {
-                let _ = reply.send(Err(message.into()));
-            }
-            if conn.stream.is_some() && conn.dropped {
-                conn.stream = None;
-            }
+        let ids: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.reply.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.fail_conn(id, message);
         }
     }
 
@@ -1231,7 +1805,11 @@ impl Task {
                     rx: tokio::sync::Mutex::new(rx),
                     peer: self.server_addr,
                 },
-                init: wire::build_handshake_init(&self.psk, unix_seconds()),
+                init: wire::build_handshake_init(
+                    &self.psk,
+                    unix_seconds(),
+                    self.cfg.stream.announced_capabilities(),
+                ),
                 attempt_deadline: Instant::now(),
                 attempt_timeout: Duration::from_millis(1000),
                 deadline: Instant::now() + HANDSHAKE_DEADLINE,
@@ -1263,7 +1841,11 @@ impl Task {
         };
         self.handshake = Some(Handshake {
             udp,
-            init: wire::build_handshake_init(&self.psk, unix_seconds()),
+            init: wire::build_handshake_init(
+                    &self.psk,
+                    unix_seconds(),
+                    self.cfg.stream.announced_capabilities(),
+                ),
             attempt_deadline: Instant::now(),
             attempt_timeout: Duration::from_millis(1000),
             deadline: Instant::now() + HANDSHAKE_DEADLINE,
@@ -1275,7 +1857,11 @@ impl Task {
     /// a responder accepts one ephC once).
     async fn send_handshake_init(&mut self) {
         if let Some(h) = &mut self.handshake {
-            h.init = wire::build_handshake_init(&self.psk, unix_seconds());
+            h.init = wire::build_handshake_init(
+                    &self.psk,
+                    unix_seconds(),
+                    self.cfg.stream.announced_capabilities(),
+                );
             h.attempt_deadline = Instant::now() + h.attempt_timeout;
             h.attempt_timeout = (h.attempt_timeout * 2).min(Duration::from_secs(2));
             let init_datagram = h.init.datagram.clone();
@@ -1328,15 +1914,19 @@ impl Task {
                             key_s2c,
                         }) => {
                             let h = self.handshake.take().unwrap();
+                            let announced = self.cfg.stream.announced_capabilities();
+                            let negotiated = announced & capabilities;
                             eprintln!(
                                 "[aero-tsubasa] session {session_id:#010x} with {} \
-                                 (protocol v{version}, peer capabilities {capabilities:#x}, inner {})",
+                                 (protocol v{version}, capabilities announced {announced:#x} \
+                                 peer {capabilities:#x} negotiated {negotiated:#x}, inner {})",
                                 self.server_addr, self.cfg.inner
                             );
                             let now = Instant::now();
                             self.session = Some(Session {
                                 udp: h.udp,
                                 session_id,
+                                negotiated_capabilities: negotiated,
                                 key_c2s,
                                 key_s2c,
                                 counter: 0,
@@ -1384,9 +1974,24 @@ impl Task {
                                 .map(|(f, _)| f.clone())
                                 .collect();
                             self.send_frame(&[wire::frame_type::NONE], &fields, 0).await;
+                            if negotiated & wire::CAP_STREAM != 0 {
+                                self.stream = Some(StreamSession::new());
+                            }
                             let queued: Vec<Vec<u8>> = self.queued_packets.drain(..).collect();
                             for packet in queued {
                                 self.send_ip_packet(&packet).await;
+                            }
+                            // Pending auto/require dials choose
+                            // their backend now that negotiation
+                            // is known.
+                            let pending: Vec<u64> = self
+                                .conns
+                                .iter()
+                                .filter(|(_, c)| matches!(c.backend, Backend::Pending))
+                                .map(|(id, _)| *id)
+                                .collect();
+                            for id in pending {
+                                self.choose_backend(id);
                             }
                             return;
                         }
@@ -1642,7 +2247,20 @@ impl Task {
                     eprintln!(
                         "[aero-tsubasa] server ended the session, will re-handshake on demand"
                     );
-                    self.session = None;
+                    self.drop_session("server ended the session");
+                }
+            }
+            Frame::Stream { token, data } => {
+                // Stream packets bypass tunnel FEC and the DATA seq
+                // reorder buffer entirely; token must match the
+                // current stream connection.
+                let matches = self
+                    .stream
+                    .as_ref()
+                    .map(|s| s.token == token)
+                    .unwrap_or(false);
+                if matches {
+                    self.handle_stream_packet(&data).await;
                 }
             }
             Frame::ProbeReq { round, sizes } => {
@@ -1725,6 +2343,8 @@ impl Task {
     }
 
     /// Frames recovered from FEC generations: DATA/FRAG in practice.
+    /// STREAM frames never ride tunnel FEC (they have their own
+    /// stripe repair), so there is deliberately no arm for them.
     async fn handle_inner_frame(&mut self, frame: Frame) {
         match frame {
             Frame::Data { .. } | Frame::Frag { .. } => Box::pin(self.handle_frame(frame)).await,
@@ -2064,6 +2684,1143 @@ impl Task {
         }
     }
 
+    // ---------------------------------------------------- stream layer
+
+    /// Own-part budget for one stream packet: wire limit minus
+    /// tunnel STREAM header (7) minus session sealing overhead.
+    fn stream_budget(&self) -> usize {
+        self.max_wire()
+            .saturating_sub(self.overhead() + 7)
+            .max(256)
+    }
+
+    fn stream_caps(&self) -> PathCaps {
+        PathCaps {
+            reads312: false,
+            max_packet: self.stream_budget(),
+            overhead: self.overhead() + 7,
+            passes: 0,
+            drops: 0,
+            scarce: false,
+            tail_repair: true,
+        }
+    }
+
+    /// Drive the stream layer: timers, actions, app writes, packet
+    /// sending (data, repairs, reports). No-op without a negotiated
+    /// stream session (off mode never creates one).
+    async fn service_stream(&mut self) {
+        // Reap dropped Pending conns even without a stream session.
+        let dropped_pending: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.dropped && matches!(c.backend, Backend::Pending))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dropped_pending {
+            self.conns.remove(&id);
+        }
+        if self.stream.is_none() || self.session.is_none() {
+            return;
+        }
+        // Stream-open timeout: OPEN neither acked nor answered for
+        // 8s. Auto falls back (nothing sent yet by construction of
+        // the fallback check); require fails. Once data was sent,
+        // PTO probes and the session-death timer govern.
+        let open_timed_out: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| match &c.backend {
+                Backend::Stream {
+                    established,
+                    sent_data,
+                    opened_at,
+                    ..
+                } => {
+                    !established
+                        && *sent_data == 0
+                        && opened_at.elapsed() > Duration::from_secs(8)
+                }
+                _ => false,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in open_timed_out {
+            if !self.fallback_to_ip(id, "stream open timed out") {
+                self.fail_conn(id, "tsubasa stream open timed out");
+            }
+        }
+        if self.stream.is_none() {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let view = {
+            let stream = self.stream.as_ref().unwrap();
+            PathView {
+                srtt_ms: stream.srtt_ms as u64,
+                rttvar_ms: stream.rttvar_ms as u64,
+                cwnd_bytes: STREAM_INFLIGHT_CAP as u64,
+                max_packet: self.stream_budget(),
+                unsettled: stream.sent.len() as u64,
+                reports_queue: false,
+            }
+        };
+        self.stream.as_mut().unwrap().conn.tick(now_ms, view);
+        self.drain_stream_actions();
+        if self.stream.is_none() {
+            return;
+        }
+        self.feed_stream_writes();
+        self.flush_stream_pending();
+        // Quiet-close the open stripe once sending pauses, so tail
+        // repair supply can start (upstream stripeQuiet = 2ms).
+        let quiet_due = {
+            let stream = self.stream.as_ref().unwrap();
+            stream.sender.open_first().is_some()
+                && !stream.conn.has_unsent()
+                && stream
+                    .last_member_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(2))
+                    .unwrap_or(false)
+        };
+        if quiet_due {
+            let caps = self.stream_caps();
+            let stream = self.stream.as_mut().unwrap();
+            let loss = stream.loss.share();
+            stream
+                .sender
+                .quiet_close_all(now_ms, &caps, loss, false, true);
+        }
+        // Send loop: repairs and data interleaved, report piggyback
+        // when due, report-only when nothing else goes out.
+        let mut data_sent = 0usize;
+        let mut repairs_sent = 0usize;
+        for _ in 0..256 {
+            if self.stream.is_none() || self.session.is_none() {
+                break;
+            }
+            // Scheduled report repeats (whole-stripe news is told
+            // REPORT_REPEAT times against loss).
+            let repeat_due = self
+                .stream
+                .as_ref()
+                .and_then(|s| s.next_report_repeat)
+                .map(|at| Instant::now() >= at)
+                .unwrap_or(false);
+            if repeat_due {
+                self.send_stream_report_only().await;
+                continue;
+            }
+            if self.stream.as_ref().unwrap().probe_pending {
+                let caps = self.stream_caps();
+                let stream = self.stream.as_mut().unwrap();
+                stream.probe_pending = false;
+                let loss = stream.loss.clone();
+                let ctx = crate::stream_stripe::SupplyCtx {
+                    loss: &loss,
+                    spells_share: 0.0,
+                    lost_again: 0.0,
+                    haste_worst: 0.0,
+                    loss_below: None,
+                };
+                stream
+                    .sender
+                    .probe(now_ms, &caps, loss.share(), &ctx);
+            }
+            let inflight = self.stream.as_ref().unwrap().inflight_bytes;
+            let has_unsent = self.stream.as_ref().unwrap().conn.has_unsent();
+            // Repair first (upstream order), but interleave with
+            // data so ahead-supply cannot starve new data.
+            // Repairs are exempt from the inflight cap: they are
+            // what unblocks acks when data is capped.
+            let want_repair =
+                repairs_sent <= data_sent || !has_unsent || inflight >= STREAM_INFLIGHT_CAP;
+            if want_repair {
+                let caps = self.stream_caps();
+                let repair = {
+                    let stream = self.stream.as_mut().unwrap();
+                    let loss = stream.loss.clone();
+                    let ctx = crate::stream_stripe::SupplyCtx {
+                        loss: &loss,
+                        spells_share: 0.0,
+                        lost_again: 0.0,
+                        haste_worst: 0.0,
+                        loss_below: None,
+                    };
+                    match stream.sender.owing(None, &ctx, &caps, 0) {
+                        Some(first) => {
+                            let carrier = stream.next_pn;
+                            stream.sender.next_repair(first, Some(carrier))
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(repair) = repair {
+                    self.send_stream_repair(repair).await;
+                    repairs_sent += 1;
+                    continue;
+                }
+            }
+            if has_unsent && inflight < STREAM_INFLIGHT_CAP {
+                if self.send_stream_data_packet().await {
+                    data_sent += 1;
+                    continue;
+                }
+            }
+            if self.stream.as_ref().unwrap().report_pending {
+                self.send_stream_report_only().await;
+                continue;
+            }
+            break;
+        }
+        self.drain_stream_actions();
+        self.flush_stream_pending();
+    }
+
+    /// Drain StreamConn actions into app channels / fallback logic.
+    fn drain_stream_actions(&mut self) {
+        loop {
+            let Some(action) = self
+                .stream
+                .as_mut()
+                .and_then(|s| s.conn.poll_action())
+            else {
+                return;
+            };
+            match action {
+                StreamAction::Deliver { id, data } => {
+                    let len = data.len();
+                    let conn_id = self
+                        .conns
+                        .iter()
+                        .find(|(_, c)| c.stream_id() == Some(id))
+                        .map(|(cid, _)| *cid);
+                    let Some(conn_id) = conn_id else {
+                        // App went away; confirm so the window moves.
+                        if let Some(stream) = &mut self.stream {
+                            stream.conn.app_read(id, len);
+                        }
+                        continue;
+                    };
+                    let conn = self.conns.get_mut(&conn_id).unwrap();
+                    if let Backend::Stream {
+                        established,
+                        received_data,
+                        ..
+                    } = &mut conn.backend
+                    {
+                        *established = true;
+                        *received_data = true;
+                    }
+                    if conn.pending_out.is_some() {
+                        // Earlier Deliver still held: append, confirm
+                        // both when the app takes the buffer.
+                        conn.pending_out.as_mut().unwrap().extend_from_slice(&data);
+                        conn.pending_deliver_len += len;
+                        continue;
+                    }
+                    match conn.to_app.as_ref().map(|tx| tx.try_send(Ok(data))) {
+                        Some(Ok(())) => {
+                            if let Some(stream) = &mut self.stream {
+                                stream.conn.app_read(id, len);
+                            }
+                        }
+                        Some(Err(mpsc::error::TrySendError::Full(Ok(data)))) => {
+                            let conn = self.conns.get_mut(&conn_id).unwrap();
+                            conn.pending_out = Some(data);
+                            conn.pending_deliver_len = len;
+                        }
+                        Some(Err(mpsc::error::TrySendError::Full(Err(_)))) => unreachable!(),
+                        _ => {
+                            let conn = self.conns.get_mut(&conn_id).unwrap();
+                            conn.to_app = None;
+                            if let Some(stream) = &mut self.stream {
+                                stream.conn.app_read(id, len);
+                            }
+                        }
+                    }
+                }
+                StreamAction::Eof { id } => {
+                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                        eprintln!("[stream-debug] eof {id}");
+                    }
+                    if let Some(conn) = self
+                        .conns
+                        .values_mut()
+                        .find(|c| c.stream_id() == Some(id))
+                    {
+                        if let Backend::Stream {
+                            established,
+                            received_data,
+                            ..
+                        } = &mut conn.backend
+                        {
+                            *established = true;
+                            *received_data = true;
+                        }
+                        if conn.pending_out.is_none() {
+                            conn.to_app = None;
+                        } else {
+                            conn.pending_eof = true;
+                        }
+                    }
+                }
+                StreamAction::Failed { id, code } => {
+                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                        eprintln!("[stream-debug] failed {id} {code:?}");
+                    }
+                    let conn_id = self
+                        .conns
+                        .iter()
+                        .find(|(_, c)| c.stream_id() == Some(id))
+                        .map(|(cid, _)| *cid);
+                    if let Some(conn_id) = conn_id {
+                        let reason = match code {
+                            Some(code) => format!("stream reset by peer (code {code})"),
+                            None => "stream connection closed".to_string(),
+                        };
+                        if !self.fallback_to_ip(conn_id, &reason) {
+                            self.fail_conn(
+                                conn_id,
+                                &format!("tsubasa dial failed: {reason}"),
+                            );
+                        }
+                    }
+                }
+                StreamAction::ReportDue => {
+                    if let Some(stream) = &mut self.stream {
+                        stream.report_pending = true;
+                    }
+                }
+                StreamAction::ProbeDue => {
+                    if let Some(stream) = &mut self.stream {
+                        stream.probe_pending = true;
+                    }
+                }
+                StreamAction::Closed { ended_there } => {
+                    self.drop_session(if ended_there {
+                        "peer ended the stream connection"
+                    } else {
+                        "stream connection closed"
+                    });
+                    return;
+                }
+                StreamAction::Accepted { .. } => {
+                    // Client mode never accepts; StreamConn resets
+                    // peer-opened streams itself.
+                }
+            }
+        }
+    }
+
+    /// Retry held Deliver buffers (and trailing EOF) for stream
+    /// conns whose app channel was full.
+    fn flush_stream_pending(&mut self) {
+        let ids: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.stream_id().is_some() && c.pending_out.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let conn = self.conns.get_mut(&id).unwrap();
+            let Some(pending) = conn.pending_out.take() else {
+                continue;
+            };
+            let stream_id = conn.stream_id().unwrap();
+            let deliver_len = conn.pending_deliver_len;
+            match conn.to_app.as_ref().map(|tx| tx.try_send(Ok(pending))) {
+                Some(Ok(())) => {
+                    conn.pending_deliver_len = 0;
+                    if conn.pending_eof {
+                        conn.pending_eof = false;
+                        conn.to_app = None;
+                    }
+                    if let Some(stream) = &mut self.stream {
+                        stream.conn.app_read(stream_id, deliver_len);
+                    }
+                }
+                Some(Err(mpsc::error::TrySendError::Full(Ok(pending)))) => {
+                    conn.pending_out = Some(pending);
+                }
+                Some(Err(mpsc::error::TrySendError::Full(Err(_)))) => unreachable!(),
+                _ => {
+                    conn.to_app = None;
+                    conn.pending_deliver_len = 0;
+                    if let Some(stream) = &mut self.stream {
+                        stream.conn.app_read(stream_id, deliver_len);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move app bytes from Conn inboxes into the stream state
+    /// machine (bounded by its send-room share), queue FIN on
+    /// half-close, RESET on drop.
+    fn feed_stream_writes(&mut self) {
+        let ids: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.stream_id().is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let (stream_id, dropped) = {
+                let conn = self.conns.get(&id).unwrap();
+                (conn.stream_id().unwrap(), conn.dropped)
+            };
+            if dropped {
+                if let Some(stream) = &mut self.stream {
+                    stream
+                        .conn
+                        .reset(stream_id, crate::stream_conn::RESET_ENDED);
+                }
+                self.conns.remove(&id);
+                continue;
+            }
+            loop {
+                let chunk = {
+                    let conn = self.conns.get(&id).unwrap();
+                    conn.inbox.front().cloned()
+                };
+                let Some(chunk) = chunk else { break };
+                let written = self
+                    .stream
+                    .as_mut()
+                    .unwrap()
+                    .conn
+                    .write(stream_id, &chunk);
+                match written {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let conn = self.conns.get_mut(&id).unwrap();
+                        if let Backend::Stream {
+                            sent_data,
+                            shadow,
+                            shadow_complete,
+                            ..
+                        } = &mut conn.backend
+                        {
+                            if *sent_data == 0 && *shadow_complete {
+                                if shadow.len() + n > WRITE_CAP {
+                                    shadow.clear();
+                                    *shadow_complete = false;
+                                } else {
+                                    shadow.extend(&chunk[..n]);
+                                }
+                            }
+                        }
+                        conn.flow.buffered.fetch_sub(n, Ordering::Relaxed);
+                        if n == chunk.len() {
+                            conn.inbox.pop_front();
+                        } else if let Some(front) = conn.inbox.front_mut() {
+                            front.drain(..n);
+                        }
+                        if conn.flow.buffered.load(Ordering::Relaxed) <= WRITE_CAP {
+                            if let Some(waker) = conn.flow.waker.lock().unwrap().take() {
+                                waker.wake();
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let conn = self.conns.get_mut(&id).unwrap();
+            if conn.close_write && conn.inbox.is_empty() {
+                if let Backend::Stream { fin_queued, .. } = &mut conn.backend {
+                    if !*fin_queued {
+                        *fin_queued = true;
+                        if let Some(stream) = &mut self.stream {
+                            stream.conn.close_write(stream_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Poll one data/control packet from StreamConn and send it,
+    /// piggybacking a due TALLY report. False when nothing sendable.
+    async fn send_stream_data_packet(&mut self) -> bool {
+        let report = if self.stream.as_ref().unwrap().report_pending {
+            self.build_tally_frame()
+        } else {
+            None
+        };
+        let report_len = report
+            .as_ref()
+            .map(|f| {
+                let mut buf = Vec::new();
+                let _ = stream_wire::encode_frame(f, &mut buf);
+                buf.len() + 2
+            })
+            .unwrap_or(0);
+        let budget = self.stream_budget().saturating_sub(report_len);
+        let now_ms = self.now_ms();
+        let Some(out) = self
+            .stream
+            .as_mut()
+            .unwrap()
+            .conn
+            .poll_packet(budget, now_ms)
+        else {
+            return false;
+        };
+        // Ledger: application bytes in this packet have left the
+        // client once we hand it to send_frame; auto fallback is
+        // over for those streams from here on.
+        for sent in &out.sent {
+            if sent.kind == SentKind::Stream && sent.len > 0 {
+                if let Some(conn) = self
+                    .conns
+                    .values_mut()
+                    .find(|c| c.stream_id() == Some(sent.id))
+                {
+                    if let Backend::Stream {
+                        sent_data, shadow, ..
+                    } = &mut conn.backend
+                    {
+                        *sent_data += sent.len;
+                        shadow.clear();
+                    }
+                }
+            }
+        }
+        let frames: Vec<stream_wire::Frame> =
+            out.frames.iter().map(convert_conn_frame).collect();
+        self.send_stream_own(frames, out.sent, report).await;
+        true
+    }
+
+    async fn send_stream_repair(&mut self, repair: RepairSymbol) {
+        if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+            eprintln!(
+                "[stream-debug] repair first={} span={} k={} coded={}",
+                repair.first,
+                repair.span,
+                repair.k,
+                repair.coded.len()
+            );
+        }
+        let report = if self.stream.as_ref().unwrap().report_pending {
+            self.build_tally_frame()
+        } else {
+            None
+        };
+        let frame = stream_wire::Frame::Repair {
+            first: repair.first,
+            span: repair.span,
+            k: repair.k as u64,
+            seed: repair.seed,
+            coded: repair.coded,
+            brief: repair.brief,
+            uncut: repair.uncut,
+        };
+        self.send_stream_own(vec![frame], Vec::new(), report).await;
+    }
+
+    /// Send one own stream packet: assign stripe membership, encode,
+    /// register with the stripe sender, seal into a bare STREAM
+    /// tunnel frame (never tunnel FEC, never DATA seq reorder).
+    async fn send_stream_own(
+        &mut self,
+        mut frames: Vec<stream_wire::Frame>,
+        sent: Vec<SentFrame>,
+        report: Option<stream_wire::Frame>,
+    ) {
+        let now_ms = self.now_ms();
+        let caps = self.stream_caps();
+        let (token, packet) = {
+            let stream = self.stream.as_mut().unwrap();
+            let pn = stream.next_pn;
+            let kinds: Vec<crate::stream_stripe::FrameKind> = frames
+                .iter()
+                .map(|f| match f {
+                    stream_wire::Frame::Ping => crate::stream_stripe::FrameKind::Ping,
+                    stream_wire::Frame::Repair { .. } => {
+                        crate::stream_stripe::FrameKind::Repair
+                    }
+                    stream_wire::Frame::Datagram { .. } => {
+                        crate::stream_stripe::FrameKind::Datagram
+                    }
+                    _ => crate::stream_stripe::FrameKind::Other,
+                })
+                .collect();
+            let (is_member, must) = crate::stream_stripe::member_of_kinds(&kinds);
+            let assignment = if is_member {
+                Some(stream.sender.assignment(
+                    pn,
+                    false,
+                    false,
+                    0,
+                    now_ms,
+                    &caps,
+                    stream.loss.share(),
+                    false,
+                ))
+            } else {
+                None
+            };
+            if let Some(assignment) = assignment {
+                frames.push(stream_wire::Frame::Member {
+                    index: assignment.index as u64,
+                    off: pn - assignment.first,
+                    brief: false,
+                });
+            }
+            let watermark = stream.sender.watermark(pn);
+            let below = pn.saturating_sub(watermark);
+            let report_frames: Vec<stream_wire::Frame> =
+                report.iter().cloned().collect();
+            let packet = match stream_wire::encode_packet(
+                &report_frames,
+                Some((pn, below, &frames)),
+            ) {
+                Ok(packet) => packet,
+                Err(e) => {
+                    eprintln!("[aero-tsubasa] stream packet encode failed: {e}");
+                    return;
+                }
+            };
+            if is_member {
+                let own = stream_wire::own_part(&packet).to_vec();
+                stream.sender.add(
+                    pn,
+                    own,
+                    packet.len(),
+                    must,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                    now_ms,
+                );
+                stream.last_member_at = Some(Instant::now());
+            }
+            stream.inflight_bytes += packet.len();
+            stream.sent.insert(
+                pn,
+                SentPacket {
+                    frames: sent,
+                    bytes: packet.len(),
+                    at: Instant::now(),
+                },
+            );
+            stream.next_pn += 1;
+            (stream.token, packet)
+        };
+        if packet.len() + 7 + self.overhead() > self.max_wire() {
+            eprintln!(
+                "[aero-tsubasa] stream packet {}B exceeds wire budget {}B",
+                packet.len() + 7 + self.overhead(),
+                self.max_wire()
+            );
+        }
+        let frame = wire::encode_stream_frame(token, &packet);
+        let pad_to = self.stream_pad_to(frame.len());
+        self.send_frame(&frame, &[], pad_to).await;
+        if report.is_some() {
+            self.after_report_sent();
+        }
+    }
+
+    /// Padding to keep a STREAM frame out of the peer's lost-size
+    /// range, mirroring send_ip_packet.
+    fn stream_pad_to(&self, frame_len: usize) -> usize {
+        let overhead = self.overhead();
+        let wire_len = frame_len + overhead;
+        if self.in_lost_range(wire_len) {
+            if let Some(s) = &self.session {
+                let (_, high, _) = s.peer_sizes;
+                let target = high as usize + 1;
+                if target <= self.max_wire() && target > overhead {
+                    return target - overhead;
+                }
+            }
+        }
+        0
+    }
+
+    fn after_report_sent(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            stream.report_pending = false;
+            stream.conn.report_sent();
+            if stream.receiver.tell_whole > 0 {
+                stream.receiver.tell_whole = 0;
+                stream.report_repeats_left = crate::stream_stripe::REPORT_REPEAT - 1;
+                stream.next_report_repeat =
+                    Some(Instant::now() + Duration::from_millis(20));
+            }
+        }
+    }
+
+    async fn send_stream_report_only(&mut self) {
+        let Some(tally) = self.build_tally_frame() else {
+            if let Some(stream) = &mut self.stream {
+                stream.report_pending = false;
+                stream.next_report_repeat = None;
+                stream.report_repeats_left = 0;
+                stream.conn.report_sent();
+            }
+            return;
+        };
+        let token = self.stream.as_ref().unwrap().token;
+        let packet = match stream_wire::encode_packet(&[tally], None) {
+            Ok(packet) => packet,
+            Err(e) => {
+                eprintln!("[aero-tsubasa] stream report encode failed: {e}");
+                return;
+            }
+        };
+        let frame = wire::encode_stream_frame(token, &packet);
+        let pad_to = self.stream_pad_to(frame.len());
+        self.send_frame(&frame, &[], pad_to).await;
+        // Repeat bookkeeping: a scheduled repeat consumes one slot;
+        // a fresh ReportDue report may schedule repeats via
+        // after_report_sent.
+        let was_repeat = self
+            .stream
+            .as_ref()
+            .map(|s| s.next_report_repeat.is_some())
+            .unwrap_or(false);
+        if was_repeat {
+            if let Some(stream) = &mut self.stream {
+                if stream.report_repeats_left > 0 {
+                    stream.report_repeats_left -= 1;
+                    stream.next_report_repeat = if stream.report_repeats_left > 0 {
+                        Some(Instant::now() + Duration::from_millis(20))
+                    } else {
+                        None
+                    };
+                } else {
+                    stream.next_report_repeat = None;
+                }
+                stream.report_pending = false;
+                stream.conn.report_sent();
+            }
+        } else {
+            self.after_report_sent();
+        }
+    }
+
+    /// Build the TALLY report frame for what we hold of the peer's
+    /// packets. None before the first peer packet arrives.
+    fn build_tally_frame(&mut self) -> Option<stream_wire::Frame> {
+        let stream = self.stream.as_mut()?;
+        let top = stream.receiver.top();
+        if top == 0 {
+            return None;
+        }
+        let next = stream.receiver.next_missing();
+        let now = Instant::now();
+        if next <= top {
+            let since = *stream.gap_since.get_or_insert(now);
+            if since.elapsed() > Duration::from_millis(250) {
+                // Gap outlived reordering: declare settled past it
+                // so the sender supplies repair; a rebuilt packet
+                // below settled is still dispatched (dedup by pn
+                // in the receiver store).
+                stream.recv_settled = stream.recv_settled.max(top + 1);
+            }
+        } else {
+            stream.gap_since = None;
+        }
+        stream.recv_settled = stream.recv_settled.max(next).min(top + 1);
+        let settled = stream.recv_settled;
+        if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+            eprintln!(
+                "[stream-debug] report top={top} next={next} settled={settled} sets={:?}",
+                stream
+                    .receiver
+                    .sets()
+                    .iter()
+                    .map(|set| (set.first, set.whole, set.got, set.k, set.repairs.len()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let (held, more) = stream.receiver.held_report(32);
+        Some(stream_wire::Frame::Tally(stream_wire::Tally {
+            largest: top,
+            settled,
+            next,
+            more,
+            stripes: held
+                .into_iter()
+                .map(|h| stream_wire::HeldStripe {
+                    first: h.first,
+                    whole: h.whole,
+                    packets: h.packets as u64,
+                    repairs: h.repairs as u64,
+                })
+                .collect(),
+        }))
+    }
+
+    /// One inbound stream packet (token already matched).
+    async fn handle_stream_packet(&mut self, data: &[u8]) {
+        let packet = match stream_wire::parse_packet(data) {
+            Ok(packet) => packet,
+            Err(_) => return,
+        };
+        let mut tally = None;
+        let mut gone = false;
+        for frame in &packet.frames {
+            match frame {
+                stream_wire::Frame::Tally(t) => tally = Some(t.clone()),
+                stream_wire::Frame::Gone => gone = true,
+                _ => {}
+            }
+        }
+        if gone {
+            self.drop_session("peer sent GONE");
+            return;
+        }
+        if let Some(tally) = tally {
+            self.on_stream_tally(&tally);
+            if self.stream.is_none() {
+                return;
+            }
+        }
+        if packet.pn == 0 {
+            return; // report-only packet
+        }
+        if packet.below > packet.pn {
+            return;
+        }
+        let now_ms = self.now_ms();
+        let eliciting = packet.frames.iter().any(|f| {
+            !matches!(
+                f,
+                stream_wire::Frame::Member { .. } | stream_wire::Frame::Tally(_)
+            )
+        });
+        let mut rebuilt_packets: Vec<Vec<u8>> = Vec::new();
+        let duplicate = {
+            let stream = self.stream.as_mut().unwrap();
+            stream
+                .receiver
+                .advance_watermark(packet.pn - packet.below);
+            let duplicate = match stream_wire::member_of(packet.pn, &packet.frames) {
+                Some((first, index, brief)) => {
+                    let outcome = stream.receiver.on_member(
+                        packet.pn,
+                        data.to_vec(),
+                        first,
+                        index as usize,
+                        brief,
+                        0,
+                        false,
+                        false,
+                    );
+                    // A member arrival can complete a rebuild just
+                    // as a repair arrival can; both outcomes carry
+                    // rebuilt packets that must be dispatched.
+                    rebuilt_packets.extend(
+                        outcome.rebuilt.into_iter().filter(|b| !b.is_empty()),
+                    );
+                    outcome.duplicate
+                }
+                None => !stream.receiver.on_plain(packet.pn),
+            };
+            if !duplicate {
+                // Repair frames are processed whether or not the
+                // carrier packet is itself a stripe member
+                // (repair-only packets carry no MEMBER).
+                for frame in &packet.frames {
+                    if let stream_wire::Frame::Repair {
+                        first,
+                        span,
+                        k,
+                        seed,
+                        coded,
+                        brief,
+                        uncut,
+                    } = frame
+                    {
+                        let repair = RepairSymbol {
+                            first: *first,
+                            span: *span,
+                            k: *k as usize,
+                            seed: *seed,
+                            coded: coded.clone(),
+                            brief: *brief,
+                            uncut: *uncut,
+                            r: 0,
+                        };
+                        let outcome = stream.receiver.on_repair(&repair);
+                        rebuilt_packets.extend(
+                            outcome.rebuilt.into_iter().filter(|b| !b.is_empty()),
+                        );
+                    }
+                }
+            }
+            duplicate
+        };
+        if !duplicate {
+            self.dispatch_stream_frames(&packet.frames, now_ms);
+            for rebuilt in rebuilt_packets {
+                if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                    eprintln!(
+                        "[stream-debug] rebuilt {}B parse={:?}",
+                        rebuilt.len(),
+                        stream_wire::parse_packet(&rebuilt)
+                            .map(|p| (p.pn, p.frames.len()))
+                    );
+                }
+                if let Ok(rebuilt_packet) = stream_wire::parse_packet(&rebuilt) {
+                    if let Some(stream) = &mut self.stream {
+                        stream.receiver.note_rebuilt(rebuilt_packet.pn);
+                    }
+                    // Rebuilt packets do not count as arrivals for
+                    // report eliciting (upstream onRebuilt).
+                    self.dispatch_stream_frames(&rebuilt_packet.frames, now_ms);
+                }
+            }
+        }
+        if let Some(stream) = &mut self.stream {
+            let late = eliciting && packet.pn < stream.recv_settled;
+            stream.conn.on_packet_meta(eliciting, false, late, now_ms);
+            if stream.receiver.ack_now {
+                stream.receiver.ack_now = false;
+                stream.report_pending = true;
+            }
+        }
+    }
+
+    fn dispatch_stream_frames(&mut self, frames: &[stream_wire::Frame], now_ms: u64) {
+        let converted: Vec<StreamFrame> = frames
+            .iter()
+            .filter_map(|f| match f {
+                stream_wire::Frame::Open { id, addr } => Some(StreamFrame::Open {
+                    id: *id,
+                    addr: addr.clone(),
+                }),
+                stream_wire::Frame::Stream { id, off, fin, data } => {
+                    Some(StreamFrame::Stream {
+                        id: *id,
+                        off: *off,
+                        fin: *fin,
+                        data: data.clone(),
+                    })
+                }
+                stream_wire::Frame::MaxData { id, max } => {
+                    Some(StreamFrame::MaxData { id: *id, max: *max })
+                }
+                stream_wire::Frame::Windows { stream, conn } => {
+                    Some(StreamFrame::Windows {
+                        stream: *stream,
+                        conn: *conn,
+                    })
+                }
+                stream_wire::Frame::Reset { id, code } => Some(StreamFrame::Reset {
+                    id: *id,
+                    code: *code,
+                }),
+                stream_wire::Frame::Ping => Some(StreamFrame::Ping),
+                stream_wire::Frame::AckFreq { seq, every, delay_us } => {
+                    Some(StreamFrame::AckFreq {
+                        seq: *seq,
+                        every: *every,
+                        delay_us: *delay_us,
+                    })
+                }
+                stream_wire::Frame::Datagram { .. } => {
+                    Some(StreamFrame::Other { eliciting: true })
+                }
+                _ => None,
+            })
+            .collect();
+        if !converted.is_empty() {
+            if let Some(stream) = &mut self.stream {
+                stream.conn.on_frames(&converted, now_ms);
+            }
+        }
+    }
+
+    /// Peer TALLY: ack exactly-once by packet number, update stripe
+    /// sender state, review missing stripes for repair supply.
+    fn on_stream_tally(&mut self, tally: &stream_wire::Tally) {
+        if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+            eprintln!(
+                "[stream-debug] tally largest={} settled={} next={} stripes={:?} sent={} inflight={}",
+                tally.largest,
+                tally.settled,
+                tally.next,
+                tally
+                    .stripes
+                    .iter()
+                    .map(|h| (h.first, h.whole, h.packets, h.repairs))
+                    .collect::<Vec<_>>(),
+                self.stream.as_ref().map(|s| s.sent.len()).unwrap_or(0),
+                self.stream
+                    .as_ref()
+                    .map(|s| s.inflight_bytes)
+                    .unwrap_or(0),
+            );
+        }
+        let caps = self.stream_caps();
+        let now_ms = self.now_ms();
+        let (ack_pns, prev_settled) = {
+            let stream = self.stream.as_ref().unwrap();
+            if tally.largest > stream.next_pn.saturating_sub(1) {
+                // Peer is tallying packets we never sent: it is
+                // talking about another connection.
+                eprintln!(
+                    "[aero-tsubasa] stream tally largest {} beyond sent {}",
+                    tally.largest,
+                    stream.next_pn - 1
+                );
+                self.drop_session("tally beyond sent packets");
+                return;
+            }
+            let (last_largest, last_settled, last_next) = stream.last_tally;
+            if tally.largest < last_largest
+                || tally.settled < last_settled
+                || tally.next < last_next
+            {
+                return; // stale report, arrived out of order
+            }
+            let mut ack_pns: Vec<u64> = stream
+                .sent
+                .keys()
+                .copied()
+                .filter(|pn| *pn < tally.next)
+                .collect();
+            for held in &tally.stripes {
+                if held.whole {
+                    if let Some(stripe) = stream.sender.stripe(held.first) {
+                        ack_pns.extend(stripe.members.iter().map(|m| m.pn));
+                    }
+                }
+            }
+            (ack_pns, last_settled)
+        };
+        let acked_in_range = ack_pns
+            .iter()
+            .filter(|pn| **pn >= prev_settled && **pn < tally.settled)
+            .count();
+        self.ack_stream_packets(ack_pns);
+        let stream = self.stream.as_mut().unwrap();
+        stream.last_tally = (tally.largest, tally.settled, tally.next);
+        for held in &tally.stripes {
+            stream.sender.apply_held(
+                held.first,
+                held.whole,
+                held.packets as usize,
+                held.repairs as usize,
+            );
+        }
+        stream.sender.apply_settled(tally.settled);
+        // Stripes entirely below `next` are whole by construction
+        // (contiguous arrival/rebuild), even when the report no
+        // longer names them; without this the sender probes the
+        // oldest such stripe forever and starves tail repair.
+        let implied_whole: Vec<(u64, usize, usize)> = stream
+            .sender
+            .stripes()
+            .iter()
+            .filter(|stripe| {
+                stripe
+                    .members
+                    .iter()
+                    .map(|m| m.pn)
+                    .max()
+                    .map(|last| last < tally.next)
+                    .unwrap_or(false)
+            })
+            .map(|stripe| (stripe.first, stripe.k(), stripe.rep_got))
+            .collect();
+        for (first, k, rep_got) in implied_whole {
+            stream.sender.apply_held(first, true, k, rep_got);
+        }
+        // Loss estimate from the settled range: packets in it that
+        // were not ack-known count as lost (arrived-but-not-yet-
+        // contiguous packets overcount slightly; that only makes
+        // repair supply more generous).
+        if tally.settled > prev_settled {
+            let n = (tally.settled - prev_settled) as usize;
+            let lost = n.saturating_sub(acked_in_range);
+            stream.loss.fates(n, lost.min(n));
+        }
+        let loss = stream.loss.clone();
+        let ctx = crate::stream_stripe::SupplyCtx {
+            loss: &loss,
+            spells_share: 0.0,
+            lost_again: 0.0,
+            haste_worst: 0.0,
+            loss_below: None,
+        };
+        let mut review_firsts: Vec<u64> =
+            tally.stripes.iter().map(|h| h.first).collect();
+        for stripe in stream.sender.stripes().iter().take(8) {
+            if !review_firsts.contains(&stripe.first) {
+                review_firsts.push(stripe.first);
+            }
+        }
+        for first in review_firsts {
+            stream
+                .sender
+                .review(first, &ctx, &caps, now_ms, loss.share());
+        }
+        let next_pn = stream.next_pn;
+        stream.sender.watermark(next_pn);
+    }
+
+    /// Ack sent packets by number, exactly once (removal from the
+    /// sent ledger is the guard against repeated/overlapping
+    /// TALLYs).
+    fn ack_stream_packets(&mut self, pns: Vec<u64>) {
+        let mut acked_frames: Vec<SentFrame> = Vec::new();
+        let mut newest_sample: Option<Duration> = None;
+        let mut newest_pn = 0u64;
+        {
+            let stream = self.stream.as_mut().unwrap();
+            for pn in pns {
+                if let Some(packet) = stream.sent.remove(&pn) {
+                    stream.inflight_bytes =
+                        stream.inflight_bytes.saturating_sub(packet.bytes);
+                    if pn >= newest_pn {
+                        newest_pn = pn;
+                        newest_sample = Some(packet.at.elapsed());
+                    }
+                    acked_frames.extend(packet.frames);
+                }
+            }
+            if let Some(sample) = newest_sample {
+                let sample_ms = sample.as_secs_f64() * 1000.0;
+                if stream.srtt_ms == 0.0 {
+                    stream.srtt_ms = sample_ms;
+                    stream.rttvar_ms = sample_ms / 2.0;
+                } else {
+                    let err = (stream.srtt_ms - sample_ms).abs();
+                    stream.rttvar_ms = stream.rttvar_ms * 0.75 + err * 0.25;
+                    stream.srtt_ms = stream.srtt_ms * 0.875 + sample_ms * 0.125;
+                }
+            }
+        }
+        for frame in &acked_frames {
+            if frame.kind == SentKind::Open {
+                if let Some(conn) = self
+                    .conns
+                    .values_mut()
+                    .find(|c| c.stream_id() == Some(frame.id))
+                {
+                    if let Backend::Stream { established, .. } = &mut conn.backend {
+                        *established = true;
+                    }
+                }
+            }
+        }
+        if !acked_frames.is_empty() {
+            let now_ms = self.now_ms();
+            if let Some(stream) = &mut self.stream {
+                stream.conn.on_acked_frames(&acked_frames, now_ms);
+            }
+        }
+    }
+
     // ------------------------------------------------------------- stack
 
     async fn service_stack(&mut self) {
@@ -2080,11 +3837,15 @@ impl Task {
                 break;
             }
         }
-        // Reap finished connections.
+        // Reap finished IP connections (stream/pending conns are
+        // reaped in service_stream / on drop).
         let now = Instant::now();
         let mut remove = Vec::new();
         for (id, conn) in self.conns.iter() {
-            let socket = self.sockets.get::<tcp::Socket>(conn.handle);
+            let Some(handle) = conn.ip_handle() else {
+                continue;
+            };
+            let socket = self.sockets.get::<tcp::Socket>(handle);
             let done = conn.dropped
                 && (!socket.is_active() || conn.drop_deadline.map(|d| now >= d).unwrap_or(false));
             if done {
@@ -2093,7 +3854,9 @@ impl Task {
         }
         for id in remove {
             if let Some(conn) = self.conns.remove(&id) {
-                self.sockets.remove(conn.handle);
+                if let Some(handle) = conn.ip_handle() {
+                    self.sockets.remove(handle);
+                }
             }
         }
     }
@@ -2109,8 +3872,11 @@ impl Task {
                     Some(c) => c,
                     None => continue,
                 };
-                let socket = self.sockets.get::<tcp::Socket>(conn.handle);
-                (conn.handle, socket.state())
+                let Some(handle) = conn.ip_handle() else {
+                    continue;
+                };
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                (handle, socket.state())
             };
             // Established: hand the stream to the dialer.
             {
@@ -2134,7 +3900,7 @@ impl Task {
                     let reply = conn.reply.take().unwrap();
                     let _ = reply.send(Err(format!(
                         "tsubasa dial {} refused or reset through tunnel",
-                        conn.dst
+                        conn.dst_label()
                     )
                     .into()));
                     conn.stream = None;
@@ -2205,15 +3971,16 @@ impl Task {
                 }
                 if let Some(pending) = conn.pending_out.take() {
                     let tx = conn.to_app.as_ref().unwrap();
-                    match tx.try_send(pending) {
+                    match tx.try_send(Ok(pending)) {
                         Ok(()) => {
                             progressed = true;
                             continue;
                         }
-                        Err(mpsc::error::TrySendError::Full(p)) => {
+                        Err(mpsc::error::TrySendError::Full(Ok(p))) => {
                             conn.pending_out = Some(p);
                             break;
                         }
+                        Err(mpsc::error::TrySendError::Full(Err(_))) => unreachable!(),
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             conn.to_app = None;
                             break;
@@ -2255,6 +4022,42 @@ impl Task {
             }
         }
         progressed
+    }
+}
+
+/// StreamConn frame -> stream_wire frame (the two enums mirror each
+/// other; stream_wire is the wire authority).
+fn convert_conn_frame(frame: &StreamFrame) -> stream_wire::Frame {
+    match frame {
+        StreamFrame::Open { id, addr } => stream_wire::Frame::Open {
+            id: *id,
+            addr: addr.clone(),
+        },
+        StreamFrame::Stream { id, off, fin, data } => stream_wire::Frame::Stream {
+            id: *id,
+            off: *off,
+            fin: *fin,
+            data: data.clone(),
+        },
+        StreamFrame::MaxData { id, max } => {
+            stream_wire::Frame::MaxData { id: *id, max: *max }
+        }
+        StreamFrame::Windows { stream, conn } => stream_wire::Frame::Windows {
+            stream: *stream,
+            conn: *conn,
+        },
+        StreamFrame::Reset { id, code } => stream_wire::Frame::Reset {
+            id: *id,
+            code: *code,
+        },
+        StreamFrame::Ping => stream_wire::Frame::Ping,
+        StreamFrame::AckFreq { seq, every, delay_us } => stream_wire::Frame::AckFreq {
+            seq: *seq,
+            every: *every,
+            delay_us: *delay_us,
+        },
+        StreamFrame::Gone => stream_wire::Frame::Gone,
+        StreamFrame::Other { .. } => stream_wire::Frame::Ping,
     }
 }
 
@@ -2406,7 +4209,8 @@ mod tests {
             (|n: &mut NodeConfig| n.ip = String::new(), "missing ip"),
             (|n: &mut NodeConfig| n.password = String::new(), "password"),
             (|n: &mut NodeConfig| n.obfs = "quic".into(), "obfs"),
-        ] as [(fn(&mut NodeConfig), &str); 10]
+            (|n: &mut NodeConfig| n.stream = "sometimes".into(), "stream"),
+        ] as [(fn(&mut NodeConfig), &str); 11]
         {
             let mut n = node();
             mutate(&mut n);
@@ -2459,13 +4263,19 @@ mod tests {
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        mock_gateway_opts(psk, false, 0)
+        // Off mode: client must announce zero capabilities even
+        // though the mock announces bit 3.
+        mock_gateway_opts(psk, false, 0, 0, (1 << 0) | (1 << 3) | (1 << 15) | (1 << 17), false, None)
     }
 
     fn mock_gateway_opts(
         psk: [u8; 32],
         fec_down: bool,
         download_bytes: usize,
+        expected_client_caps: u64,
+        peer_caps: u64,
+        stream_echo: bool,
+        expected_stream_addr: Option<&'static str>,
     ) -> (
         SocketAddr,
         mpsc::UnboundedSender<Vec<u8>>,
@@ -2496,6 +4306,12 @@ mod tests {
             assert!(ts.abs_diff(unix_seconds()) <= 120);
             let fields = wire::parse_fields(&pt[8..]);
             assert_eq!(fields[0].value, vec![2, 2], "versions field");
+            let caps_field = fields.iter().find(|f| f.kind == 2).expect("caps field");
+            assert_eq!(
+                caps_field.value,
+                expected_client_caps.to_le_bytes().to_vec(),
+                "client announced capabilities"
+            );
 
             let secret = x25519_dalek::StaticSecret::from(crypto::random_bytes::<32>());
             let eph_s = *x25519_dalek::PublicKey::from(&secret).as_bytes();
@@ -2507,13 +4323,9 @@ mod tests {
                         kind: 1,
                         value: vec![2],
                     },
-                    // Announce streams+PQ+short headers: the client
-                    // announced none, so none may be used on it.
                     wire::Field {
                         kind: 2,
-                        value: ((1u64 << 0) | (1 << 3) | (1 << 15) | (1 << 17))
-                            .to_le_bytes()
-                            .to_vec(),
+                        value: peer_caps.to_le_bytes().to_vec(),
                     },
                 ],
                 &mut resp_fields,
@@ -2588,6 +4400,11 @@ mod tests {
             let mut fec_open_since: Option<Instant> = None;
             let mut download_left = download_bytes;
             let mut declared_inner = false;
+            let mut mock_stream = if stream_echo {
+                Some(MockStream::new(expected_stream_addr))
+            } else {
+                None
+            };
             loop {
                 tokio::select! {
                     received = udp.recv_from(&mut buf) => {
@@ -2665,6 +4482,25 @@ mod tests {
                             Frame::FecRepair { .. } => Frame::None,
                             other => other,
                         };
+                        if let Frame::Stream { token, data } = &frame {
+                            assert_ne!(*token, 0);
+                            if let Some(mock) = &mut mock_stream {
+                                mock.token = Some(*token);
+                                for out_frame in mock.on_packet(data) {
+                                    let pt = wire::encode_packet_plaintext(&out_frame, 0, &[]);
+                                    let dg = wire::seal_data_packet(
+                                        &key_s2c, session_id, counter, &pt,
+                                    );
+                                    counter += 1;
+                                    udp.send_to(
+                                        &crypto::obfs_wrap(&obfs_key, &dg),
+                                        client_addr,
+                                    )
+                                    .await
+                                    .unwrap();
+                                }
+                            }
+                        }
                         if let Frame::Data { data, .. } = frame {
                             if !declared_inner {
                                 // Reordered ahead of the declaration:
@@ -2700,6 +4536,16 @@ mod tests {
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+                }
+                if let Some(mock) = &mut mock_stream {
+                    for out_frame in mock.tick() {
+                        let pt = wire::encode_packet_plaintext(&out_frame, 0, &[]);
+                        let dg = wire::seal_data_packet(&key_s2c, session_id, counter, &pt);
+                        counter += 1;
+                        udp.send_to(&crypto::obfs_wrap(&obfs_key, &dg), client_addr)
+                            .await
+                            .unwrap();
+                    }
                 }
                 let now = SmolInstant::from_millis(epoch.elapsed().as_millis() as i64);
                 iface.poll(now, &mut device, &mut sockets);
@@ -2765,6 +4611,528 @@ mod tests {
         (addr, client_tx, client_rx)
     }
 
+
+    /// Simplified stream-layer echo server for tests: server-mode
+    /// StreamConn + stripe sender/receiver (member/repair/rebuild,
+    /// TALLY reports both ways), mirroring the client's glue at
+    /// reduced fidelity (no pacing, no loss estimation beyond a
+    /// prior). Enough to prove the client OPENs with the original
+    /// host name, moves bytes both ways under loss, acks via TALLY,
+    /// and half-closes cleanly.
+    struct MockStream {
+        conn: StreamConn,
+        sender: StripeSender,
+        receiver: StripeReceiver,
+        loss: LossShare,
+        last_member_at: Option<Instant>,
+        probe_pending: bool,
+        token: Option<u32>,
+        next_pn: u64,
+        sent: BTreeMap<u64, Vec<SentFrame>>,
+        report_pending: bool,
+        expected_addr: Option<&'static str>,
+        epoch: Instant,
+    }
+
+    impl MockStream {
+        fn new(expected_addr: Option<&'static str>) -> MockStream {
+            let mut loss = LossShare::new();
+            loss.remember(0.05);
+            MockStream {
+                conn: StreamConn::new(StreamConfig {
+                    client: false,
+                    ..StreamConfig::default()
+                }),
+                sender: StripeSender::new(),
+                receiver: StripeReceiver::new(crate::stream_conn::DEFAULT_CONN_WINDOW),
+                loss,
+                last_member_at: None,
+                probe_pending: false,
+                token: None,
+                next_pn: 1,
+                sent: BTreeMap::new(),
+                report_pending: false,
+                expected_addr,
+                epoch: Instant::now(),
+            }
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.epoch.elapsed().as_millis() as u64
+        }
+
+        fn on_packet(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+            let Ok(packet) = stream_wire::parse_packet(data) else {
+                return Vec::new();
+            };
+            for frame in &packet.frames {
+                if let stream_wire::Frame::Tally(tally) = frame {
+                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                        eprintln!(
+                            "[mock-debug] tally largest={} settled={} next={} stripes={:?} sent={}",
+                            tally.largest,
+                            tally.settled,
+                            tally.next,
+                            tally
+                                .stripes
+                                .iter()
+                                .map(|h| (h.first, h.whole, h.packets, h.repairs))
+                                .collect::<Vec<_>>(),
+                            self.sent.len()
+                        );
+                    }
+                    let mut acked: Vec<u64> = self
+                        .sent
+                        .keys()
+                        .copied()
+                        .filter(|pn| *pn < tally.next)
+                        .collect();
+                    for held in &tally.stripes {
+                        if held.whole {
+                            if let Some(stripe) = self.sender.stripe(held.first) {
+                                acked.extend(stripe.members.iter().map(|m| m.pn));
+                            }
+                        }
+                        self.sender.apply_held(
+                            held.first,
+                            held.whole,
+                            held.packets as usize,
+                            held.repairs as usize,
+                        );
+                    }
+                    self.sender.apply_settled(tally.settled);
+                    let implied_whole: Vec<(u64, usize, usize)> = self
+                        .sender
+                        .stripes()
+                        .iter()
+                        .filter(|stripe| {
+                            stripe
+                                .members
+                                .iter()
+                                .map(|m| m.pn)
+                                .max()
+                                .map(|last| last < tally.next)
+                                .unwrap_or(false)
+                        })
+                        .map(|stripe| (stripe.first, stripe.k(), stripe.rep_got))
+                        .collect();
+                    for (first, k, rep_got) in implied_whole {
+                        self.sender.apply_held(first, true, k, rep_got);
+                    }
+                    let caps = PathCaps::default();
+                    let loss = self.loss.clone();
+                    let ctx = crate::stream_stripe::SupplyCtx {
+                        loss: &loss,
+                        ..Default::default()
+                    };
+                    let now_ms = self.now_ms();
+                    let mut review_firsts: Vec<u64> =
+                        tally.stripes.iter().map(|h| h.first).collect();
+                    for stripe in self.sender.stripes().iter().take(8) {
+                        if !review_firsts.contains(&stripe.first) {
+                            review_firsts.push(stripe.first);
+                        }
+                    }
+                    for first in review_firsts {
+                        self.sender
+                            .review(first, &ctx, &caps, now_ms, loss.share());
+                    }
+                    let mut frames = Vec::new();
+                    for pn in acked {
+                        if let Some(sent) = self.sent.remove(&pn) {
+                            frames.extend(sent);
+                        }
+                    }
+                    if !frames.is_empty() {
+                        let now_ms = self.now_ms();
+                        self.conn.on_acked_frames(&frames, now_ms);
+                    }
+                }
+            }
+            if packet.pn == 0 {
+                return self.drain_and_send();
+            }
+            let eliciting = packet.frames.iter().any(|f| {
+                !matches!(
+                    f,
+                    stream_wire::Frame::Member { .. } | stream_wire::Frame::Tally(_)
+                )
+            });
+            let mut rebuilt = Vec::new();
+            let duplicate = match stream_wire::member_of(packet.pn, &packet.frames) {
+                Some((first, index, brief)) => {
+                    let outcome = self.receiver.on_member(
+                        packet.pn,
+                        data.to_vec(),
+                        first,
+                        index as usize,
+                        brief,
+                        0,
+                        false,
+                        false,
+                    );
+                    rebuilt.extend(
+                        outcome.rebuilt.into_iter().filter(|b| !b.is_empty()),
+                    );
+                    outcome.duplicate
+                }
+                None => !self.receiver.on_plain(packet.pn),
+            };
+            if !duplicate {
+                for frame in &packet.frames {
+                    if let stream_wire::Frame::Repair {
+                        first,
+                        span,
+                        k,
+                        seed,
+                        coded,
+                        brief,
+                        uncut,
+                    } = frame
+                    {
+                        let outcome = self.receiver.on_repair(&RepairSymbol {
+                            first: *first,
+                            span: *span,
+                            k: *k as usize,
+                            seed: *seed,
+                            coded: coded.clone(),
+                            brief: *brief,
+                            uncut: *uncut,
+                            r: 0,
+                        });
+                        rebuilt.extend(
+                            outcome.rebuilt.into_iter().filter(|b| !b.is_empty()),
+                        );
+                    }
+                }
+            }
+            if !duplicate {
+                self.dispatch(&packet.frames);
+                for bytes in rebuilt {
+                    if let Ok(rebuilt_packet) = stream_wire::parse_packet(&bytes) {
+                        self.receiver.note_rebuilt(rebuilt_packet.pn);
+                        self.dispatch(&rebuilt_packet.frames);
+                    }
+                }
+            }
+            let now_ms = self.now_ms();
+            self.conn.on_packet_meta(eliciting, false, false, now_ms);
+            if self.receiver.ack_now {
+                self.receiver.ack_now = false;
+                self.report_pending = true;
+            }
+            self.drain_and_send()
+        }
+
+        fn dispatch(&mut self, frames: &[stream_wire::Frame]) {
+            let converted: Vec<StreamFrame> = frames
+                .iter()
+                .filter_map(|f| match f {
+                    stream_wire::Frame::Open { id, addr } => Some(StreamFrame::Open {
+                        id: *id,
+                        addr: addr.clone(),
+                    }),
+                    stream_wire::Frame::Stream { id, off, fin, data } => {
+                        Some(StreamFrame::Stream {
+                            id: *id,
+                            off: *off,
+                            fin: *fin,
+                            data: data.clone(),
+                        })
+                    }
+                    stream_wire::Frame::MaxData { id, max } => {
+                        Some(StreamFrame::MaxData { id: *id, max: *max })
+                    }
+                    stream_wire::Frame::Windows { stream, conn } => {
+                        Some(StreamFrame::Windows {
+                            stream: *stream,
+                            conn: *conn,
+                        })
+                    }
+                    stream_wire::Frame::Reset { id, code } => Some(StreamFrame::Reset {
+                        id: *id,
+                        code: *code,
+                    }),
+                    stream_wire::Frame::Ping => Some(StreamFrame::Ping),
+                    stream_wire::Frame::AckFreq { seq, every, delay_us } => {
+                        Some(StreamFrame::AckFreq {
+                            seq: *seq,
+                            every: *every,
+                            delay_us: *delay_us,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !converted.is_empty() {
+                let now_ms = self.now_ms();
+                self.conn.on_frames(&converted, now_ms);
+            }
+        }
+
+        fn tick(&mut self) -> Vec<Vec<u8>> {
+            let now_ms = self.now_ms();
+            if self.sender.open_first().is_some()
+                && !self.conn.has_unsent()
+                && self
+                    .last_member_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(2))
+                    .unwrap_or(false)
+            {
+                let caps = PathCaps::default();
+                let loss = self.loss.share();
+                self.sender
+                    .quiet_close_all(now_ms, &caps, loss, false, true);
+            }
+            self.conn.tick(
+                now_ms,
+                PathView {
+                    srtt_ms: 60,
+                    rttvar_ms: 20,
+                    cwnd_bytes: 1 << 20,
+                    max_packet: 1100,
+                    unsettled: self.sent.len() as u64,
+                    reports_queue: false,
+                },
+            );
+            self.drain_and_send()
+        }
+
+        fn drain_and_send(&mut self) -> Vec<Vec<u8>> {
+            loop {
+                let Some(action) = self.conn.poll_action() else {
+                    break;
+                };
+                match action {
+                    StreamAction::Accepted { addr, .. } => {
+                        if let Some(expected) = self.expected_addr {
+                            assert_eq!(
+                                String::from_utf8_lossy(&addr),
+                                expected,
+                                "OPEN must carry the original host name"
+                            );
+                        }
+                    }
+                    StreamAction::Deliver { id, data } => {
+                        let len = data.len();
+                        self.conn.app_read(id, len);
+                        let mut rest = &data[..];
+                        while !rest.is_empty() {
+                            match self.conn.write(id, rest) {
+                                Ok(0) => {
+                                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                                        eprintln!("[mock-debug] write room 0, {} left", rest.len());
+                                    }
+                                    break;
+                                }
+                                Ok(n) => rest = &rest[n..],
+                                Err(e) => {
+                                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                                        eprintln!("[mock-debug] write err {e:?}, {} left", rest.len());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    StreamAction::Eof { id } => self.conn.close_write(id),
+                    StreamAction::ReportDue => self.report_pending = true,
+                    StreamAction::ProbeDue => self.probe_pending = true,
+                    _ => {}
+                }
+            }
+            if self.probe_pending {
+                self.probe_pending = false;
+                let caps = PathCaps::default();
+                let loss = self.loss.clone();
+                let ctx = crate::stream_stripe::SupplyCtx {
+                    loss: &loss,
+                    ..Default::default()
+                };
+                let now_ms = self.now_ms();
+                self.sender.probe(now_ms, &caps, loss.share(), &ctx);
+            }
+            let mut out = Vec::new();
+            let mut data_sent = 0usize;
+            let mut repairs_sent = 0usize;
+            for _ in 0..128 {
+                // Repairs interleaved with data (repair-first
+                // absolute would starve echo data/FIN behind
+                // ahead-supply).
+                let repair = if repairs_sent <= data_sent || !self.conn.has_unsent() {
+                    let caps = PathCaps::default();
+                    let loss = self.loss.clone();
+                    let ctx = crate::stream_stripe::SupplyCtx {
+                        loss: &loss,
+                        ..Default::default()
+                    };
+                    match self.sender.owing(None, &ctx, &caps, 0) {
+                        Some(first) => {
+                            let carrier = self.next_pn;
+                            self.sender.next_repair(first, Some(carrier))
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(repair) = repair {
+                    if std::env::var_os("AERO_STREAM_DEBUG").is_some() {
+                        eprintln!(
+                            "[mock-debug] repair first={} span={} k={}",
+                            repair.first, repair.span, repair.k
+                        );
+                    }
+                    repairs_sent += 1;
+                    let frame = stream_wire::Frame::Repair {
+                        first: repair.first,
+                        span: repair.span,
+                        k: repair.k as u64,
+                        seed: repair.seed,
+                        coded: repair.coded,
+                        brief: repair.brief,
+                        uncut: repair.uncut,
+                    };
+                    if let Some(bytes) = self.send_own(vec![frame], Vec::new()) {
+                        out.push(bytes);
+                    }
+                    continue;
+                }
+                let now_ms = self.now_ms();
+                match self.conn.poll_packet(1100, now_ms) {
+                    Some(packet) => {
+                        data_sent += 1;
+                        let frames: Vec<stream_wire::Frame> =
+                            packet.frames.iter().map(convert_conn_frame).collect();
+                        if let Some(bytes) = self.send_own(frames, packet.sent) {
+                            out.push(bytes);
+                        }
+                    }
+                    None => {
+                        if self.report_pending {
+                            if let Some(tally) = self.build_tally() {
+                                if let Ok(bytes) =
+                                    stream_wire::encode_packet(&[tally], None)
+                                {
+                                    out.push(self.wrap(bytes));
+                                }
+                            }
+                            self.report_pending = false;
+                            self.conn.report_sent();
+                        }
+                        break;
+                    }
+                }
+            }
+            out
+        }
+
+        fn send_own(
+            &mut self,
+            mut frames: Vec<stream_wire::Frame>,
+            sent: Vec<SentFrame>,
+        ) -> Option<Vec<u8>> {
+            let report = if self.report_pending {
+                self.build_tally()
+            } else {
+                None
+            };
+            let pn = self.next_pn;
+            let kinds: Vec<crate::stream_stripe::FrameKind> = frames
+                .iter()
+                .map(|f| match f {
+                    stream_wire::Frame::Ping => crate::stream_stripe::FrameKind::Ping,
+                    stream_wire::Frame::Repair { .. } => {
+                        crate::stream_stripe::FrameKind::Repair
+                    }
+                    _ => crate::stream_stripe::FrameKind::Other,
+                })
+                .collect();
+            let (is_member, must) = crate::stream_stripe::member_of_kinds(&kinds);
+            let now_ms = self.now_ms();
+            if is_member {
+                let caps = PathCaps::default();
+                let assignment = self.sender.assignment(
+                    pn,
+                    false,
+                    false,
+                    0,
+                    now_ms,
+                    &caps,
+                    self.loss.share(),
+                    false,
+                );
+                frames.push(stream_wire::Frame::Member {
+                    index: assignment.index as u64,
+                    off: pn - assignment.first,
+                    brief: false,
+                });
+            }
+            let watermark = self.sender.watermark(pn);
+            let report_frames: Vec<stream_wire::Frame> =
+                report.iter().cloned().collect();
+            let bytes = stream_wire::encode_packet(
+                &report_frames,
+                Some((pn, pn - watermark, &frames)),
+            )
+            .ok()?;
+            if is_member {
+                let own = stream_wire::own_part(&bytes).to_vec();
+                self.sender.add(
+                    pn,
+                    own,
+                    bytes.len(),
+                    must,
+                    false,
+                    false,
+                    false,
+                    false,
+                    0,
+                    now_ms,
+                );
+                self.last_member_at = Some(Instant::now());
+            }
+            self.sent.insert(pn, sent);
+            self.next_pn += 1;
+            if report.is_some() {
+                self.report_pending = false;
+                self.conn.report_sent();
+            }
+            Some(self.wrap(bytes))
+        }
+
+        fn build_tally(&mut self) -> Option<stream_wire::Frame> {
+            let top = self.receiver.top();
+            if top == 0 {
+                return None;
+            }
+            let next = self.receiver.next_missing();
+            let (held, more) = self.receiver.held_report(32);
+            Some(stream_wire::Frame::Tally(stream_wire::Tally {
+                largest: top,
+                settled: next,
+                next,
+                more,
+                stripes: held
+                    .into_iter()
+                    .map(|h| stream_wire::HeldStripe {
+                        first: h.first,
+                        whole: h.whole,
+                        packets: h.packets as u64,
+                        repairs: h.repairs as u64,
+                    })
+                    .collect(),
+            }))
+        }
+
+        fn wrap(&mut self, packet: Vec<u8>) -> Vec<u8> {
+            // Token is learned from the client's first STREAM frame
+            // via on_packet's caller; tests set it through the
+            // frame handler below. Default keeps the frame shape.
+            wire::encode_stream_frame(self.token.unwrap_or(0x8000_0001), &packet)
+        }
+    }
+
     #[tokio::test]
     async fn tcp_echo_through_mock_gateway() {
         let psk = [42u8; 32];
@@ -2811,6 +5179,232 @@ mod tests {
             .expect("EOF must arrive")
             .unwrap();
         assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn validate_stream_modes() {
+        assert_eq!(validate(&node()).unwrap().stream, StreamMode::Off);
+        for (value, mode) in [
+            ("off", StreamMode::Off),
+            ("auto", StreamMode::Auto),
+            ("require", StreamMode::Require),
+            (" AUTO ", StreamMode::Auto),
+        ] {
+            let mut n = node();
+            n.stream = value.into();
+            assert_eq!(validate(&n).unwrap().stream, mode, "{value}");
+        }
+        // Announced capabilities: off is zero (byte-identical
+        // handshake), auto/require announce bit 3 only.
+        assert_eq!(StreamMode::Off.announced_capabilities(), 0);
+        assert_eq!(StreamMode::Auto.announced_capabilities(), wire::CAP_STREAM);
+        assert_eq!(
+            StreamMode::Require.announced_capabilities(),
+            wire::CAP_STREAM
+        );
+    }
+
+    /// Stream echo through the mock: client announces bit 3 only,
+    /// OPEN carries the original host name (mock asserts), bytes
+    /// echo both ways including a bulk transfer, half-close EOFs.
+    #[tokio::test]
+    async fn stream_echo_through_mock_gateway() {
+        for mode in ["auto", "require"] {
+            let psk = [44u8; 32];
+            let (server, tx, rx) = mock_gateway_opts(
+                psk,
+                false,
+                0,
+                wire::CAP_STREAM,
+                (1 << 3) | (1 << 15),
+                true,
+                Some("echo.example:80"),
+            );
+            let mut cfg = node();
+            cfg.server = server.ip().to_string();
+            cfg.server_port = server.port();
+            cfg.stream = mode.into();
+            let validated = validate(&cfg).unwrap();
+            let client =
+                Client::with_psk_memory(validated, psk, server, tx, rx).await;
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.dial_target(
+                    "echo.example",
+                    Some(Ipv4Addr::new(203, 0, 113, 7)),
+                    80,
+                ),
+            )
+            .await
+            .expect("stream dial must not hang")
+            .expect("stream dial through mock gateway");
+            stream.write_all(b"hello stream").await.unwrap();
+            let mut got = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+                .await
+                .expect("stream echo must not hang")
+                .unwrap();
+            assert_eq!(&got, b"hello stream", "{mode}");
+
+            let payload: Vec<u8> =
+                (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let payload2 = payload.clone();
+            let writer = tokio::spawn(async move {
+                wr.write_all(&payload2).await.unwrap();
+                wr.shutdown().await.unwrap();
+            });
+            let mut received = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(20), rd.read_exact(&mut received))
+                .await
+                .expect("stream bulk echo must not hang")
+                .unwrap();
+            assert_eq!(received, payload, "{mode}");
+            writer.await.unwrap();
+            let mut tail = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), rd.read_to_end(&mut tail))
+                .await
+                .expect("stream EOF must arrive")
+                .unwrap();
+            assert!(tail.is_empty(), "{mode}");
+        }
+    }
+
+    /// Auto with a peer that does not negotiate bit 3 falls back to
+    /// the IP-packet path (mock gateway TCP echo), even though the
+    /// client announced bit 3.
+    #[tokio::test]
+    async fn stream_auto_falls_back_without_bit3() {
+        let psk = [45u8; 32];
+        let (server, tx, rx) = mock_gateway_opts(
+            psk,
+            false,
+            0,
+            wire::CAP_STREAM,
+            1 << 15, // no CapStream
+            false,
+            None,
+        );
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        cfg.stream = "auto".into();
+        let validated = validate(&cfg).unwrap();
+        let client = Client::with_psk_memory(validated, psk, server, tx, rx).await;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_target("echo.example", Some(Ipv4Addr::new(203, 0, 113, 7)), 80),
+        )
+        .await
+        .expect("fallback dial must not hang")
+        .expect("fallback dial through mock gateway");
+        stream.write_all(b"hello fallback").await.unwrap();
+        let mut got = [0u8; 14];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+            .await
+            .expect("fallback echo must not hang")
+            .unwrap();
+        assert_eq!(&got, b"hello fallback");
+    }
+
+    /// Require with a peer that does not negotiate bit 3 fails the
+    /// dial instead of falling back.
+    #[tokio::test]
+    async fn stream_require_fails_without_bit3() {
+        let psk = [46u8; 32];
+        let (server, tx, rx) =
+            mock_gateway_opts(psk, false, 0, wire::CAP_STREAM, 0, false, None);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        cfg.stream = "require".into();
+        let validated = validate(&cfg).unwrap();
+        let client = Client::with_psk_memory(validated, psk, server, tx, rx).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_target("echo.example", Some(Ipv4Addr::new(203, 0, 113, 7)), 80),
+        )
+        .await
+        .expect("require dial must resolve");
+        let err = match result {
+            Ok(_) => panic!("require without bit 3 must fail"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("bit 3"), "{err}");
+    }
+
+    /// Stream echo under WAN-like impairment (30ms each way, 3%
+    /// loss both directions): stripe repair + TALLY + PTO must
+    /// still deliver every byte.
+    #[tokio::test]
+    async fn stream_echo_under_loss() {
+        let psk = [47u8; 32];
+        let (server, to_server, from_server) = mock_gateway_opts(
+            psk,
+            false,
+            0,
+            wire::CAP_STREAM,
+            1 << 3,
+            true,
+            Some("echo.example:80"),
+        );
+        let (client_tx, impair_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        impair(impair_rx, to_server, 30, 30, 0x1234567);
+        let (impair_tx, client_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        impair(from_server, impair_tx, 30, 30, 0x89abcdef);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        cfg.stream = "auto".into();
+        let validated = validate(&cfg).unwrap();
+        let client =
+            Client::with_psk_memory(validated, psk, server, client_tx, client_rx).await;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.dial_target("echo.example", Some(Ipv4Addr::new(203, 0, 113, 7)), 80),
+        )
+        .await
+        .expect("lossy stream dial must not hang")
+        .expect("lossy stream dial");
+        let payload: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let payload2 = payload.clone();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&payload2).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut received = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(60), rd.read_exact(&mut received))
+            .await
+            .expect("lossy stream echo must not hang")
+            .unwrap();
+        assert_eq!(received, payload);
+        writer.await.unwrap();
+    }
+
+    /// UDP stays on the IP-packet path in stream auto mode.
+    #[tokio::test]
+    async fn udp_echo_in_stream_auto_mode() {
+        let psk = [48u8; 32];
+        let (server, tx, rx) =
+            mock_gateway_opts(psk, false, 0, wire::CAP_STREAM, 1 << 3, true, None);
+        let mut cfg = node();
+        cfg.server = server.ip().to_string();
+        cfg.server_port = server.port();
+        cfg.stream = "auto".into();
+        let validated = validate(&cfg).unwrap();
+        let client = Client::with_psk_memory(validated, psk, server, tx, rx).await;
+        let session = client.dial_udp().await.unwrap();
+        session
+            .send_to("203.0.113.7", 53, b"hello udp auto")
+            .await
+            .unwrap();
+        let (src, payload) = tokio::time::timeout(Duration::from_secs(10), session.recv_from())
+            .await
+            .expect("udp reply must not hang")
+            .unwrap();
+        assert_eq!(src, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 53));
+        assert_eq!(payload, b"hello udp auto");
     }
 
     #[test]
@@ -2909,7 +5503,7 @@ mod tests {
             for (fec_down, loss) in scenarios {
             let psk = [77u8; 32];
             let bytes: usize = std::env::var("WAN_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
-            let (server, to_server, from_server) = mock_gateway_opts(psk, fec_down, bytes);
+            let (server, to_server, from_server) = mock_gateway_opts(psk, fec_down, bytes, 0, 1 << 3, false, None);
             let (client_tx, impair_rx) = mpsc::unbounded_channel::<Vec<u8>>();
             impair(impair_rx, to_server, 150, loss, 0x1234567);
             let (impair_tx, client_rx) = mpsc::unbounded_channel::<Vec<u8>>();

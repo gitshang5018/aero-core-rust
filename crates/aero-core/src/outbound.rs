@@ -821,18 +821,27 @@ impl Outbounds {
         port: u16,
     ) -> Result<BoxStream, BoxErr> {
         // IP-packet tunnel needs a real destination IP: resolve via
-        // kernel DNS, never system DNS (FakeIP on the router).
-        let dial_host = if host.parse::<IpAddr>().is_ok() {
-            host.to_string()
-        } else {
-            let ips = self.resolve_ips(host).await;
-            ips.iter()
-                .find(|i| i.is_ipv4())
-                .or_else(|| ips.first())
-                .map(|i| i.to_string())
-                .ok_or_else(|| format!("tsubasa dial {host}:{port}: no real addresses"))?
+        // kernel DNS, never system DNS (FakeIP on the router). The
+        // original host is kept for the stream layer's server-side
+        // dial; the resolved IPv4 is the IP path / auto fallback.
+        // No IPv4 is only fatal off-stream (dial_target errors
+        // then); stream auto/require can still dial by name.
+        let fallback = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => Some(v4),
+            Ok(IpAddr::V6(_)) => None,
+            Err(_) => {
+                let ips = self.resolve_ips(host).await;
+                ips.iter().find_map(|i| match i {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                })
+            }
         };
-        let stream = self.tsubasa_client(o).await?.dial(&dial_host, port).await?;
+        let stream = self
+            .tsubasa_client(o)
+            .await?
+            .dial_target(host, fallback, port)
+            .await?;
         Ok(boxed(stream))
     }
 
@@ -1001,6 +1010,16 @@ pub fn tsubasa_node_config(o: &Outbound) -> Result<aero_tsubasa::NodeConfig, Box
         also,
         ports,
         via: s("via"),
+        stream: match o.extra.get("stream") {
+            None => String::new(),
+            Some(v) => v.as_str().map(String::from).ok_or_else(|| {
+                format!(
+                    "tsubasa outbound {}: stream must be a string \
+                     (\"off\", \"auto\" or \"require\")",
+                    o.tag()
+                )
+            })?,
+        },
     })
 }
 

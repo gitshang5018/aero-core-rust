@@ -72,8 +72,11 @@
   （PolyForm Noncommercial 1.0.0，非商业使用）。依据 PROTOCOL.md
   独立实现 UDP + obfs=tls 子集：握手/数据包/DATA·FRAG 帧，
   TCP 经 smoltcp 用户态栈、UDP 手工 IP 包走 IP 包隧道
-  （socks UDP ASSOCIATE / tproxy UDP 已接，stream 层未在
-  PROTOCOL.md 规格化）；FEC 双向：接收解码 + 按对端声明的
+  （socks UDP ASSOCIATE / tproxy UDP 已接）；stream 层
+  （capability bit 3）已接入，节点配置 `stream` 三档：
+  `off`（默认，IP 包路径，行为不变）/ `auto`（协商到
+  bit 3 走 STREAM 帧多路复用，未协商自动回落 IP 路径）/
+  `require`（未协商直接报错）；FEC 双向：接收解码 + 按对端声明的
   repairs/generation 发送 FECDATA/FECREPAIR、NACK 应答。
   faketcp/look/hello/via/also/ports 节点 check 直接报错、
   不静默降级，继续用 Go 版。细节与限制见
