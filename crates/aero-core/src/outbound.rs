@@ -43,14 +43,71 @@ pub struct Outbounds {
     /// server and destination domains; set after construction.
     dns: Mutex<Option<Arc<crate::dns::DnsEngine>>>,
     addr_cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
-    /// Lazily created tsubasa node clients by tag (phase 3 batch 2).
+    /// Tsubasa session pools by tag. One session's pacing budget
+    /// caps aggregate throughput on high-RTT lines (real machine:
+    /// 1 lane ~300KB/s, 4 lanes 1.5MB/s), so dials stripe over
+    /// TSUBASA_LANES sessions, least-active first.
     #[cfg(feature = "tsubasa")]
-    tsubasa_clients: tokio::sync::Mutex<HashMap<String, Arc<aero_tsubasa::Client>>>,
-    /// Round-robin cursor over the tsubasa session pool: one
-    /// session's pacing/report budget caps aggregate throughput on
-    /// high-RTT lines, so TCP dials stripe over 4 sessions.
-    #[cfg(feature = "tsubasa")]
-    tsubasa_rr: std::sync::atomic::AtomicUsize,
+    tsubasa_pools: Mutex<HashMap<String, Arc<TsubasaPool>>>,
+}
+
+#[cfg(feature = "tsubasa")]
+pub const TSUBASA_LANES: usize = 8;
+
+#[cfg(feature = "tsubasa")]
+struct TsubasaLane {
+    cell: tokio::sync::OnceCell<Arc<aero_tsubasa::Client>>,
+    /// Dials assigned but not yet established (creation/handshake),
+    /// counted in lane load so a burst spreads instead of piling
+    /// onto the first not-yet-created lane.
+    pending: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "tsubasa")]
+struct TsubasaPool {
+    lanes: Vec<TsubasaLane>,
+}
+
+#[cfg(feature = "tsubasa")]
+impl TsubasaPool {
+    fn new() -> TsubasaPool {
+        TsubasaPool {
+            lanes: (0..TSUBASA_LANES)
+                .map(|_| TsubasaLane {
+                    cell: tokio::sync::OnceCell::new(),
+                    pending: std::sync::atomic::AtomicUsize::new(0),
+                })
+                .collect(),
+        }
+    }
+    fn load(&self, i: usize) -> usize {
+        let lane = &self.lanes[i];
+        lane.pending.load(std::sync::atomic::Ordering::Relaxed)
+            + lane.cell.get().map(|c| c.stats().1).unwrap_or(0)
+    }
+    /// Least-loaded lane; ties go to the lowest index, and an
+    /// uncreated lane has load 0 so bursts create lanes in order.
+    fn pick(&self) -> usize {
+        (0..self.lanes.len()).min_by_key(|&i| self.load(i)).unwrap_or(0)
+    }
+    fn summary(&self) -> String {
+        self.lanes
+            .iter()
+            .enumerate()
+            .map(|(i, lane)| match lane.cell.get() {
+                Some(c) => {
+                    let (dials, active, up, down) = c.stats();
+                    format!("L{i}:conn{active}/dial{dials}/down{:.1}MB/up{:.1}MB",
+                        down as f64 / 1e6, up as f64 / 1e6)
+                }
+                None => format!("L{i}:off"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn total_dials(&self) -> u64 {
+        self.lanes.iter().filter_map(|l| l.cell.get()).map(|c| c.stats().0).sum()
+    }
 }
 
 impl Outbounds {
@@ -88,9 +145,7 @@ impl Outbounds {
             dns: Mutex::new(None),
             addr_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "tsubasa")]
-            tsubasa_clients: tokio::sync::Mutex::new(HashMap::new()),
-            #[cfg(feature = "tsubasa")]
-            tsubasa_rr: std::sync::atomic::AtomicUsize::new(0),
+            tsubasa_pools: Mutex::new(HashMap::new()),
         }
     }
 
@@ -633,34 +688,118 @@ impl Outbounds {
     /// aero-tsubasa crate; unsupported node options (faketcp, look,
     /// via, also/ports) fail loudly there, never silently downgrade.
     #[cfg(feature = "tsubasa")]
-    async fn tsubasa_client(
+    fn tsubasa_pool(&self, tag: &str) -> Arc<TsubasaPool> {
+        self.tsubasa_pools
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(TsubasaPool::new()))
+            .clone()
+    }
+
+    /// Create lane `slot` if needed. Creation (Argon2 + resolve)
+    /// runs outside any lock via OnceCell, so lanes build in
+    /// parallel instead of serializing behind one mutex.
+    #[cfg(feature = "tsubasa")]
+    async fn tsubasa_lane(
         self: &Arc<Self>,
         o: &Outbound,
+        pool: &Arc<TsubasaPool>,
+        slot: usize,
     ) -> Result<Arc<aero_tsubasa::Client>, BoxErr> {
-        let slot = self
-            .tsubasa_rr
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % 4;
-        let key = format!("{}#{slot}", o.tag());
-        let mut clients = self.tsubasa_clients.lock().await;
-        match clients.get(&key) {
-            Some(c) => Ok(c.clone()),
-            None => {
-                let mut cfg = tsubasa_node_config(o)?;
+        let this = self.clone();
+        let o = o.clone();
+        pool.lanes[slot]
+            .cell
+            .get_or_try_init(|| async move {
+                let mut cfg = tsubasa_node_config(&o)?;
                 cfg.inner_offset = slot as u32;
                 if cfg.server.parse::<IpAddr>().is_err() {
-                    let ips = self.resolve_ips(&cfg.server).await;
+                    let ips = this.resolve_ips(&cfg.server).await;
                     let ip = ips.iter().find(|i| i.is_ipv4()).or_else(|| ips.first()).ok_or_else(|| {
                         format!("tsubasa {}: resolve {}: no real addresses", o.tag(), cfg.server)
                     })?;
                     cfg.server = ip.to_string();
                 }
-                let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
-                clients.insert(key, client.clone());
-                Ok(client)
+                Ok::<_, BoxErr>(Arc::new(aero_tsubasa::Client::new(cfg).await?))
+            })
+            .await
+            .cloned()
+    }
+
+    #[cfg(feature = "tsubasa")]
+    async fn tsubasa_client(
+        self: &Arc<Self>,
+        o: &Outbound,
+    ) -> Result<Arc<aero_tsubasa::Client>, BoxErr> {
+        let pool = self.tsubasa_pool(o.tag());
+        let slot = pool.pick();
+        pool.lanes[slot]
+            .pending
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let result = self.tsubasa_lane(o, &pool, slot).await;
+        pool.lanes[slot]
+            .pending
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    /// Prewarm every pool lane in parallel (handshake included via
+    /// a held UDP session) and start the 30s pool summary log.
+    /// Previously only lane 0 was warmed; the rest were created
+    /// lazily under a lock during the first burst, which cut the
+    /// browser's parallel connections (59 -> 34) and throughput.
+    #[cfg(feature = "tsubasa")]
+    pub async fn prewarm_tsubasa(self: &Arc<Self>, tag: &str) {
+        let Some(o) = self.map.get(tag).cloned() else { return };
+        let pool = self.tsubasa_pool(tag);
+        let mut joins = Vec::new();
+        for slot in 0..TSUBASA_LANES {
+            let this = self.clone();
+            let o = o.clone();
+            let pool = pool.clone();
+            joins.push(tokio::spawn(async move {
+                match this.tsubasa_lane(&o, &pool, slot).await {
+                    Ok(client) => match client.dial_udp().await {
+                        Ok(sess) => {
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(600)).await;
+                                drop(sess);
+                            });
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                }
+            }));
+        }
+        // Summary logger: one line per 30s, only when dials moved.
+        let weak = Arc::downgrade(&pool);
+        let tag_owned = tag.to_string();
+        tokio::spawn(async move {
+            let mut last = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(pool) = weak.upgrade() else { break };
+                let total = pool.total_dials();
+                if total != last {
+                    last = total;
+                    eprintln!("[aero-core] tsubasa pool {tag_owned}: {}", pool.summary());
+                }
+            }
+        });
+        let mut ok = 0;
+        for j in joins {
+            if j.await.unwrap_or(false) {
+                ok += 1;
             }
         }
+        eprintln!("[aero-core] prewarmed {tag} tsubasa pool {ok}/{TSUBASA_LANES} lanes");
     }
+
+    #[cfg(not(feature = "tsubasa"))]
+    pub async fn prewarm_tsubasa(self: &Arc<Self>, _tag: &str) {}
 
     #[cfg(not(feature = "tsubasa"))]
     async fn tsubasa_client(
@@ -1132,5 +1271,25 @@ mod tests {
             Some("gone")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn tsubasa_pool_pick_spreads_burst_over_lanes() {
+        // Simulate a burst: each assignment raises pending, so the
+        // next pick must move to another lane until all 8 carry one,
+        // then round over again evenly (never pile on lane 0).
+        let pool = TsubasaPool::new();
+        let mut counts = [0usize; TSUBASA_LANES];
+        for _ in 0..34 {
+            let slot = pool.pick();
+            counts[slot] += 1;
+            pool.lanes[slot]
+                .pending
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(counts.iter().all(|&c| c >= 4), "counts {counts:?}");
+        assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1);
+        assert!(pool.summary().contains("L7:off"));
     }
 }

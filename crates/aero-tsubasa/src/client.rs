@@ -14,7 +14,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address,
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -254,6 +254,22 @@ enum Cmd {
     },
 }
 
+/// Per-session counters for pool diagnostics (lane assignment and
+/// the periodic pool summary log in aero-core).
+#[derive(Default)]
+pub struct ClientStats {
+    pub dials: AtomicU64,
+    pub active: AtomicUsize,
+    pub up_bytes: AtomicU64,
+    pub down_bytes: AtomicU64,
+}
+impl ClientStats {
+    pub fn snapshot(&self) -> (u64, usize, u64, u64) {
+        (self.dials.load(Ordering::Relaxed), self.active.load(Ordering::Relaxed),
+         self.up_bytes.load(Ordering::Relaxed), self.down_bytes.load(Ordering::Relaxed))
+    }
+}
+
 /// One TCP connection through the tunnel.
 pub struct ConnStream {
     id: u64,
@@ -262,6 +278,7 @@ pub struct ConnStream {
     read_buf: VecDeque<u8>,
     flow: Arc<FlowControl>,
     write_closed: bool,
+    stats: Arc<ClientStats>,
 }
 
 struct FlowControl {
@@ -279,7 +296,7 @@ impl AsyncRead for ConnStream {
     ) -> Poll<std::io::Result<()>> {
         if self.read_buf.is_empty() {
             match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => self.read_buf.extend(chunk),
+                Poll::Ready(Some(chunk)) => { self.stats.down_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed); self.read_buf.extend(chunk) }
                 Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
                 Poll::Pending => return Poll::Pending,
             }
@@ -315,6 +332,7 @@ impl AsyncWrite for ConnStream {
         let chunk = buf[..buf.len().min(64 * 1024)].to_vec();
         let n = chunk.len();
         self.flow.buffered.fetch_add(n, Ordering::Relaxed);
+        self.stats.up_bytes.fetch_add(n as u64, Ordering::Relaxed);
         if self
             .cmd
             .send(Cmd::Data {
@@ -344,6 +362,7 @@ impl AsyncWrite for ConnStream {
 
 impl Drop for ConnStream {
     fn drop(&mut self) {
+        self.stats.active.fetch_sub(1, Ordering::Relaxed);
         let _ = self.cmd.send(Cmd::Drop { id: self.id });
     }
 }
@@ -387,6 +406,7 @@ impl Drop for UdpSession {
 /// call site; one session + one userspace stack per node.
 pub struct Client {
     cmd: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<ClientStats>,
 }
 
 impl Client {
@@ -405,9 +425,11 @@ impl Client {
     async fn with_psk(validated: Validated, psk: [u8; 32]) -> Result<Client, Error> {
         let server_addr = resolve_server(&validated.server, validated.server_port).await?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let task = Task::new(validated, psk, server_addr, cmd_tx.clone());
+        let stats = Arc::new(ClientStats::default());
+        let mut task = Task::new(validated, psk, server_addr, cmd_tx.clone());
+        task.stats = stats.clone();
         tokio::spawn(task.run(cmd_rx));
-        Ok(Client { cmd: cmd_tx })
+        Ok(Client { cmd: cmd_tx, stats })
     }
 
     /// Test-only: in-memory wire instead of UDP (sandbox forbids
@@ -421,11 +443,15 @@ impl Client {
         rx: mpsc::UnboundedReceiver<Vec<u8>>,
     ) -> Client {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(ClientStats::default());
         let mut task = Task::new(validated, psk, server_addr, cmd_tx.clone());
         task.memory_wire = Some((tx, rx));
+        task.stats = stats.clone();
         tokio::spawn(task.run(cmd_rx));
-        Client { cmd: cmd_tx }
+        Client { cmd: cmd_tx, stats }
     }
+
+    pub fn stats(&self) -> (u64, usize, u64, u64) { self.stats.snapshot() }
 
     /// Open a UDP session through the tunnel. The session starts the
     /// handshake if needed; datagrams queue until it is up.
@@ -736,6 +762,7 @@ struct Task {
     conns: HashMap<u64, Conn>,
     udp_sessions: HashMap<u64, UdpSess>,
     next_conn_id: u64,
+    stats: Arc<ClientStats>,
     next_local_port: u16,
     epoch: Instant,
     #[cfg(test)]
@@ -786,6 +813,7 @@ impl Task {
             conns: HashMap::new(),
             udp_sessions: HashMap::new(),
             next_conn_id: 1,
+            stats: Arc::new(ClientStats::default()),
             next_local_port: 49152,
             epoch,
             #[cfg(test)]
@@ -910,7 +938,10 @@ impl Task {
                     buffered: AtomicUsize::new(0),
                     waker: Mutex::new(None),
                 });
+                self.stats.dials.fetch_add(1, Ordering::Relaxed);
+                self.stats.active.fetch_add(1, Ordering::Relaxed);
                 let stream = ConnStream {
+                    stats: self.stats.clone(),
                     id,
                     cmd: self.cmd_tx.clone(),
                     rx: to_app_rx,

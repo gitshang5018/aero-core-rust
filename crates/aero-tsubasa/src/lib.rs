@@ -28,6 +28,6 @@ mod crypto;
 mod fec;
 mod wire;
 
-pub use client::{validate, Client, ConnStream, NodeConfig, UdpSession, Validated};
+pub use client::{validate, Client, ClientStats, ConnStream, NodeConfig, UdpSession, Validated};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

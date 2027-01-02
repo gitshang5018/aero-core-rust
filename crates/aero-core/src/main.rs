@@ -224,7 +224,13 @@ async fn start_generation(cfg: &Config) -> Result<Vec<tokio::task::JoinHandle<Re
     // Prewarm multiplexed node sessions (hy2/tsubasa) so the first
     // delay test / connection does not pay handshake on a lossy line.
     for o in &cfg.outbounds {
-        if matches!(o.kind.as_str(), "hysteria2" | "tsubasa" | "tuic") {
+        if o.kind == "tsubasa" {
+            let ctx = ctx.clone();
+            let tag = o.tag().to_string();
+            tokio::spawn(async move {
+                ctx.outbounds.prewarm_tsubasa(&tag).await;
+            });
+        } else if matches!(o.kind.as_str(), "hysteria2" | "tuic") {
             let ctx = ctx.clone();
             let tag = o.tag().to_string();
             tokio::spawn(async move {
