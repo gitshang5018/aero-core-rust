@@ -1,6 +1,6 @@
 //! Wire formats of PROTOCOL.md sections 3 (handshake), 4 (data packets)
 //! and 5 (frames and fields), restricted to what this client speaks:
-//! protocol version 2, no capability bits announced (so no post-quantum
+//! protocol version 2, capability bit 21 only (so no post-quantum
 //! exchange, no stream layer, no short headers, no repairs-among-packets),
 //! one path (path 0), application data as DATA/FRAG frames carrying IP
 //! packets, and FEC generations decoded on receipt.
@@ -79,8 +79,11 @@ pub fn build_handshake_init(psk: &[u8; 32], timestamp: u64) -> HandshakeInit {
                 value: vec![PROTOCOL_VERSION, PROTOCOL_VERSION],
             },
             Field {
-                kind: 2, // capabilities: none announced
-                value: vec![0u8; 8],
+                // capabilities: bit 21 only (report `came` on
+                // probes, 5.3) so the sender does not shrink its
+                // packets to 1220 bytes for a peer without it (5.4).
+                kind: 2,
+                value: vec![0, 0, 0x20, 0, 0, 0, 0, 0],
             },
         ],
         &mut fields,
@@ -660,7 +663,7 @@ pub fn parse_seen(value: &[u8]) -> Vec<(u8, u16)> {
 
 /// `report` (5.3): path u8 | counter u64 | packets u64 | bytes u64 |
 /// received-at u64 | held u32. No `came` numbers: those belong to
-/// capability bits 17/21, which this client does not announce.
+/// `came` added by report_field_came when a probe arrived (bit 21).
 pub fn report_field(
     path: u8,
     counter: u64,
@@ -669,13 +672,31 @@ pub fn report_field(
     received_at_us: u64,
     held_us: u32,
 ) -> Field {
-    let mut value = Vec::with_capacity(37);
+    report_field_came(path, counter, packets, bytes, received_at_us, held_us, None)
+}
+
+/// Report with the bit-21 `came` bitmap: which of the last 128
+/// packets arrived, lowest bit of the first number = `counter`.
+pub fn report_field_came(
+    path: u8,
+    counter: u64,
+    packets: u64,
+    bytes: u64,
+    received_at_us: u64,
+    held_us: u32,
+    came: Option<[u64; 2]>,
+) -> Field {
+    let mut value = Vec::with_capacity(53);
     value.push(path);
     value.extend_from_slice(&counter.to_be_bytes());
     value.extend_from_slice(&packets.to_be_bytes());
     value.extend_from_slice(&bytes.to_be_bytes());
     value.extend_from_slice(&received_at_us.to_be_bytes());
     value.extend_from_slice(&held_us.to_be_bytes());
+    if let Some(came) = came {
+        value.extend_from_slice(&came[0].to_be_bytes());
+        value.extend_from_slice(&came[1].to_be_bytes());
+    }
     Field {
         kind: field_tag::REPORT,
         value,
@@ -694,7 +715,7 @@ mod tests {
         assert_eq!(&init.datagram[..4], &[0, 0, 0, 0]);
         assert_eq!(&init.datagram[4..36], &init.eph_public);
         // The sealed part opens with the section 3.1 key and shows the
-        // timestamp, versions [2,2] and zero capabilities.
+        // timestamp, versions [2,2] and bit-21 capabilities.
         let mut info = b"tsubasa-handshake-v1|".to_vec();
         info.extend_from_slice(&init.eph_public);
         let key = crypto::expand32(&psk, &info);
@@ -708,7 +729,7 @@ mod tests {
         assert_eq!(fields[0].kind, 1);
         assert_eq!(fields[0].value, vec![2, 2]);
         assert_eq!(fields[1].kind, 2);
-        assert_eq!(fields[1].value, vec![0u8; 8]);
+        assert_eq!(fields[1].value, vec![0, 0, 0x20, 0, 0, 0, 0, 0]); // bit 21
     }
 
     #[test]

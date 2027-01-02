@@ -264,8 +264,12 @@ pub async fn serve_mixed(
         let tag = tag.clone();
         tokio::spawn(async move {
             if let Err(e) = handle(stream, peer, &tag, &ctx).await {
-                eprintln!("[aero-core] connection error: {e}");
-                ctx.router.logs.warning(format!("connection error: {e}"));
+                // early eof: peer closed during handshake/delay
+                // test; benign, do not alarm in the log.
+                if !e.to_string().contains("early eof") {
+                    eprintln!("[aero-core] connection error: {e}");
+                    ctx.router.logs.warning(format!("connection error: {e}"));
+                }
             }
         });
     }
@@ -896,8 +900,12 @@ pub async fn serve_direct(
             if let Err(e) =
                 handle_direct_tcp(stream, peer, &tag, oh, override_port, port, &ctx).await
             {
-                eprintln!("[aero-core] connection error: {e}");
-                ctx.router.logs.warning(format!("connection error: {e}"));
+                // early eof: peer closed during handshake/delay
+                // test; benign, do not alarm in the log.
+                if !e.to_string().contains("early eof") {
+                    eprintln!("[aero-core] connection error: {e}");
+                    ctx.router.logs.warning(format!("connection error: {e}"));
+                }
             }
         });
     }

@@ -229,7 +229,13 @@ async fn start_generation(cfg: &Config) -> Result<Vec<tokio::task::JoinHandle<Re
             let tag = o.tag().to_string();
             tokio::spawn(async move {
                 match ctx.outbounds.dial_udp(&tag).await {
-                    Ok(_) => eprintln!("[aero-core] prewarmed {tag}"),
+                    // Hold the session so it stays warm instead of
+                    // being dropped (and torn down) immediately.
+                    Ok(sess) => {
+                        eprintln!("[aero-core] prewarmed {tag}");
+                        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                        drop(sess);
+                    }
                     Err(e) => eprintln!("[aero-core] prewarm {tag} failed: {e}"),
                 }
             });

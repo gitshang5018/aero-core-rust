@@ -6,7 +6,7 @@
 //! What is implemented (the minimal usable subset):
 //! - UDP transport, optional section-7 obfuscation (`obfs = "tls"`)
 //! - Section 3 handshake (Argon2id psk, X25519, AES-256-GCM), protocol
-//!   version 2, no capability bits announced
+//!   version 2, capability bit 21 only
 //! - Section 4 data packets, section 5 DATA/FRAG frames carrying IP
 //!   packets, declarations/reports/seen, PROBE replies, keepalives
 //! - Section 5.5 FEC generations both ways: decoding on receipt, and

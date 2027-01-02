@@ -685,6 +685,12 @@ struct Session {
     report_interval: Option<Duration>,
     last_report_sent: Instant,
     recv_since_report: bool,
+    /// Bit-21 came bitmap relative to highest_counter.
+    came: [u64; 2],
+    probe_since_report: bool,
+    /// Adaptive reorder deadline from measured gap-fill times.
+    reorder_deadline: Duration,
+    gap_fill_ewma_ms: f64,
 }
 
 struct FragState {
@@ -816,7 +822,7 @@ impl Task {
                                     // mid-batch so TCP ACKs leave
                                     // while the burst is still
                                     // arriving, not after it.
-                                    if i % 64 == 63 {
+                                    if i % 8 == 7 {
                                         self.service_stack().await;
                                     }
                                 }
@@ -1054,9 +1060,9 @@ impl Task {
         let report_due = match &self.session {
             Some(s) => {
                 s.recv_since_report
-                    && s.report_interval
-                        .map(|i| now.duration_since(s.last_report_sent) >= i)
-                        .unwrap_or(false)
+                    && (s.probe_since_report
+                        || now.duration_since(s.last_report_sent)
+                            >= s.report_interval.unwrap_or(Duration::from_millis(250)))
             }
             None => false,
         };
@@ -1065,13 +1071,16 @@ impl Task {
                 let s = self.session.as_mut().unwrap();
                 s.last_report_sent = now;
                 s.recv_since_report = false;
-                wire::report_field(
+                let came = if s.probe_since_report { Some(s.came) } else { None };
+                s.probe_since_report = false;
+                wire::report_field_came(
                     0,
                     s.highest_counter,
                     s.recv_packets,
                     s.recv_bytes,
                     unix_micros().saturating_sub(now.duration_since(s.highest_recv_at).as_micros() as u64),
                     now.duration_since(s.highest_recv_at).as_micros() as u32,
+                    came,
                 )
             };
             self.session.as_mut().unwrap().pending_fields.push(report);
@@ -1301,6 +1310,10 @@ impl Task {
                                 reorder_next: None,
                                 reorder_buf: BTreeMap::new(),
                                 reorder_gap_since: None,
+                                came: [0; 2],
+                                probe_since_report: false,
+                                reorder_deadline: REORDER_DEADLINE,
+                                gap_fill_ewma_ms: 30.0,
                                 declarations: self.initial_declarations(),
                                 pending_fields: Vec::new(),
                                 server_decls: HashMap::new(),
@@ -1373,6 +1386,15 @@ impl Task {
                 wire::declaration(field_tag::ADDRESSES, 1, &addresses),
                 false,
             ),
+            (
+                // We measure the path too: reports every 250ms.
+                wire::declaration(
+                    field_tag::REPORTS_WANTED,
+                    1,
+                    &250_000u32.to_be_bytes(),
+                ),
+                false,
+            ),
             (wire::declaration(field_tag::SIZES, 1, &sizes), false),
             (wire::declaration(field_tag::REPAIRS, 1, &repairs), false),
         ]
@@ -1416,21 +1438,41 @@ impl Task {
             session.recv_packets += 1;
             session.recv_bytes += (datagram.len() - if self.cfg.obfs { 17 } else { 0 }) as u64;
             if counter >= session.highest_counter {
+                let shift = (counter - session.highest_counter).min(128) as u32;
+                if shift >= 128 {
+                    session.came = [0; 2];
+                } else if shift > 0 {
+                    let (lo, hi) = (session.came[0], session.came[1]);
+                    session.came = if shift >= 64 {
+                        [hi << (shift - 64), 0]
+                    } else {
+                        [(lo << shift) | (hi >> (64 - shift)), hi << shift]
+                    };
+                }
+                session.came[0] |= 1;
                 session.highest_counter = counter;
                 session.highest_recv_at = now;
+            } else {
+                let back = session.highest_counter - counter;
+                if back < 128 {
+                    session.came[(back / 64) as usize] |= 1u64 << (back % 64);
+                }
             }
         }
         self.handle_fields(&decoded.fields, matches!(decoded.frame, Frame::None));
         if decoded.ask_report {
             let report = {
-                let s = self.session.as_ref().unwrap();
-                wire::report_field(
+                let s = self.session.as_mut().unwrap();
+                let came = if s.probe_since_report { Some(s.came) } else { None };
+                s.probe_since_report = false;
+                wire::report_field_came(
                     0,
                     s.highest_counter,
                     s.recv_packets,
                     s.recv_bytes,
                     unix_micros().saturating_sub(now.duration_since(s.highest_recv_at).as_micros() as u64),
                     now.duration_since(s.highest_recv_at).as_micros() as u32,
+                    came,
                 )
             };
             self.session.as_mut().unwrap().pending_fields.push(report);
@@ -1644,7 +1686,13 @@ impl Task {
                     self.send_frame(&frame, &[], 0).await;
                 }
             }
-            Frame::None | Frame::Probe { .. } | Frame::Unknown { .. } => {}
+            Frame::Probe { .. } => {
+                if let Some(s) = &mut self.session {
+                    s.probe_since_report = true;
+                    s.recv_since_report = true;
+                }
+            }
+            Frame::None | Frame::Unknown { .. } => {}
         }
     }
 
@@ -1736,7 +1784,14 @@ impl Task {
                     }
                     None => {
                         if s.reorder_buf.is_empty() {
-                            s.reorder_gap_since = None;
+                            if let Some(since) = s.reorder_gap_since.take() {
+                                let fill_ms = since.elapsed().as_secs_f64() * 1000.0;
+                                s.gap_fill_ewma_ms =
+                                    s.gap_fill_ewma_ms * 0.8 + fill_ms * 0.2;
+                                s.reorder_deadline = Duration::from_millis(
+                                    (s.gap_fill_ewma_ms * 2.0).clamp(60.0, 250.0) as u64,
+                                );
+                            }
                         } else if s.reorder_gap_since.is_none() {
                             s.reorder_gap_since = Some(Instant::now());
                         }
@@ -1762,7 +1817,7 @@ impl Task {
                 None => return,
             };
             match s.reorder_gap_since {
-                Some(since) if since.elapsed() >= REORDER_DEADLINE => {
+                Some(since) if since.elapsed() >= s.reorder_deadline => {
                     s.reorder_gap_since = None;
                     s.reorder_buf.iter().next().map(|(&seq, _)| seq)
                 }

@@ -1,0 +1,2 @@
+Rust tsubasa 客户端（IP包路径，smoltcp 0.12 用户态 TCP，MTU1280，rx窗2MiB窗缩放，Reno，ACK delay关，FEC 16源+6修复/代，DATA seq重排缓冲60ms跳缺口，NACK宽限60ms）连官方服务端，用户电信线路RTT约300ms抖动丢包。真机YouTube约300KB/s。模拟300msRTT+0-20ms抖动：0%丢包423KB/s，1%约375KB/s，稳态约500KB/s，在途约160KB。官方客户端同线路明显更快（本地同机15MB/s）。下载方向发送端是远端TCP（YouTube Linux/服务端转发），我们是接收端+ACK+FEC接收。
+问题：接收端还能做哪些改动提速？逐项评估：重排截止自适应RTT（60ms vs 150/300）、FEC修复数6→12/16、MTU1280→1400、ACK频率/延迟ACK/ACK聚合、通告窗口、SACK（smoltcp无）、report pacing字段、stream层、并行多连接、接收缓冲/批量。给出按预期收益排序、每项机制与风险、模拟A/B判据。不要编造协议字段。

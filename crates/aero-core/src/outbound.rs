@@ -46,6 +46,11 @@ pub struct Outbounds {
     /// Lazily created tsubasa node clients by tag (phase 3 batch 2).
     #[cfg(feature = "tsubasa")]
     tsubasa_clients: tokio::sync::Mutex<HashMap<String, Arc<aero_tsubasa::Client>>>,
+    /// Round-robin cursor over the tsubasa session pool: one
+    /// session's pacing/report budget caps aggregate throughput on
+    /// high-RTT lines, so TCP dials stripe over 4 sessions.
+    #[cfg(feature = "tsubasa")]
+    tsubasa_rr: std::sync::atomic::AtomicUsize,
 }
 
 impl Outbounds {
@@ -84,6 +89,8 @@ impl Outbounds {
             addr_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "tsubasa")]
             tsubasa_clients: tokio::sync::Mutex::new(HashMap::new()),
+            #[cfg(feature = "tsubasa")]
+            tsubasa_rr: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -630,8 +637,13 @@ impl Outbounds {
         self: &Arc<Self>,
         o: &Outbound,
     ) -> Result<Arc<aero_tsubasa::Client>, BoxErr> {
+        let slot = self
+            .tsubasa_rr
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % 4;
+        let key = format!("{}#{slot}", o.tag());
         let mut clients = self.tsubasa_clients.lock().await;
-        match clients.get(o.tag()) {
+        match clients.get(&key) {
             Some(c) => Ok(c.clone()),
             None => {
                 let mut cfg = tsubasa_node_config(o)?;
@@ -643,7 +655,7 @@ impl Outbounds {
                     cfg.server = ip.to_string();
                 }
                 let client = Arc::new(aero_tsubasa::Client::new(cfg).await?);
-                clients.insert(o.tag().to_string(), client.clone());
+                clients.insert(key, client.clone());
                 Ok(client)
             }
         }
