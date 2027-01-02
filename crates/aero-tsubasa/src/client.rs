@@ -534,7 +534,7 @@ impl Device for VirtDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = MTU;
-        caps.max_burst_size = Some(64);
+        caps.max_burst_size = Some(256);
         caps
     }
 }
@@ -794,11 +794,18 @@ impl Task {
                         // Batch-drain queued datagrams: one packet
                         // per loop iteration capped downloads at
                         // ~200KB/s regardless of window size.
-                        for _ in 0..512 {
+                        for i in 0..512 {
                             match self.try_recv_datagram(&mut buf) {
                                 Some((len, from)) => {
                                     let datagram = buf[..len].to_vec();
                                     self.handle_datagram(&datagram, from).await;
+                                    // ACK clock: service the stack
+                                    // mid-batch so TCP ACKs leave
+                                    // while the burst is still
+                                    // arriving, not after it.
+                                    if i % 64 == 63 {
+                                        self.service_stack().await;
+                                    }
                                 }
                                 None => break,
                             }
@@ -1867,7 +1874,7 @@ impl Task {
     // ------------------------------------------------------------- stack
 
     async fn service_stack(&mut self) {
-        for _ in 0..8 {
+        for _ in 0..32 {
             let now = self.now();
             self.iface.poll(now, &mut self.device, &mut self.sockets);
             let outgoing: Vec<Vec<u8>> = self.device.tx.drain(..).collect();
