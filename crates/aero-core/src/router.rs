@@ -4,6 +4,7 @@
 //! and actions (route / reject / sniff / hijack-dns).
 use crate::cache::{CacheStore, SavedRuleSet};
 use crate::config::{BoxErr, Config, RouteRule};
+use crate::inbound::conn::{ConnRegistry, LogHub};
 use crate::outbound::Outbounds;
 use crate::remote_ruleset::{self, FetchOutcome, RemoteDef};
 use crate::ruleset::{HeadlessRule, MatchCtx, RuleSet};
@@ -62,6 +63,60 @@ pub enum RouteAction {
     HijackDns,
 }
 
+/// Route action plus the Clash-style description of the deciding
+/// rule (see `Router::evaluate_described`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteDecision {
+    pub action: RouteAction,
+    pub rule: String,
+    pub rule_payload: String,
+}
+
+/// Clash-style (type, payload) rows for one route rule: one row
+/// per condition value, logical rules as a single row.
+pub fn rule_entries(rule: &RouteRule) -> Vec<(String, String)> {
+    if rule.kind.as_deref() == Some("logical") || !rule.rules.is_empty() {
+        let mode = if rule.mode.as_deref() == Some("or") {
+            "or"
+        } else {
+            "and"
+        };
+        return vec![("Logical".to_string(), mode.to_string())];
+    }
+    let mut rows: Vec<(String, String)> = Vec::new();
+    fn push(rows: &mut Vec<(String, String)>, kind: &str, values: &[String]) {
+        for v in values {
+            rows.push((kind.to_string(), v.clone()));
+        }
+    }
+    push(&mut rows, "Domain", &rule.domain);
+    push(&mut rows, "DomainSuffix", &rule.domain_suffix);
+    push(&mut rows, "DomainKeyword", &rule.domain_keyword);
+    push(&mut rows, "DomainRegex", &rule.domain_regex);
+    push(&mut rows, "IPCIDR", &rule.ip_cidr);
+    if rule.ip_is_private {
+        rows.push(("IPIsPrivate".to_string(), String::new()));
+    }
+    push(&mut rows, "SrcIPCIDR", &rule.source_ip_cidr);
+    push(&mut rows, "RuleSet", &rule.rule_set);
+    for p in &rule.port {
+        rows.push(("DstPort".to_string(), p.to_string()));
+    }
+    push(&mut rows, "DstPort", &rule.port_range);
+    for p in &rule.source_port {
+        rows.push(("SrcPort".to_string(), p.to_string()));
+    }
+    push(&mut rows, "SrcPort", &rule.source_port_range);
+    push(&mut rows, "Network", &rule.network);
+    push(&mut rows, "Protocol", &rule.protocol);
+    push(&mut rows, "Inbound", &rule.inbound);
+    push(&mut rows, "ClashMode", &rule.clash_mode);
+    if rows.is_empty() {
+        rows.push(("Match".to_string(), String::new()));
+    }
+    rows
+}
+
 /// Hot-swappable rule-set content: remote updates replace the inner
 /// Arc after a successful parse; in-flight matches keep the old set.
 pub struct RuleSetHandle {
@@ -103,6 +158,29 @@ pub struct Router {
     final_outbound: String,
     pub rule_sets: HashMap<String, Arc<RuleSetHandle>>,
     remote: Arc<RemoteShared>,
+    /// Current Clash mode, canonical sing-box spelling
+    /// ("Rule" / "Global" / "Direct", or a custom clash_mode
+    /// value as configured). Matched case-insensitively.
+    mode: RwLock<String>,
+    /// Clash API secret from experimental.clash_api.secret.
+    secret: Option<String>,
+    /// Live connection registry for the Clash panel. Lives here
+    /// (not on Context) so every inbound path and the API share
+    /// it without changing Context's construction.
+    pub conns: Arc<ConnRegistry>,
+    /// Log ring + broadcast for Clash /logs.
+    pub logs: Arc<LogHub>,
+}
+
+/// Canonical Clash mode spelling: the three sing-box modes are
+/// title-case, custom modes keep their configured spelling.
+pub fn normalize_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "rule" => "Rule".to_string(),
+        "global" => "Global".to_string(),
+        "direct" => "Direct".to_string(),
+        _ => mode.trim().to_string(),
+    }
 }
 
 fn now_unix() -> i64 {
@@ -322,6 +400,18 @@ impl Router {
                 }
             }
         }
+        let clash_api = cfg
+            .experimental
+            .as_ref()
+            .and_then(|e| e.clash_api.as_ref());
+        let default_mode = clash_api
+            .and_then(|c| c.default_mode.as_deref())
+            .map(normalize_mode)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Rule".to_string());
+        let secret = clash_api
+            .and_then(|c| c.secret.clone())
+            .filter(|s| !s.is_empty());
         Ok(Router {
             rules,
             final_outbound,
@@ -331,6 +421,10 @@ impl Router {
                 state: Mutex::new(remote_state),
                 cache,
             }),
+            mode: RwLock::new(default_mode),
+            secret,
+            conns: ConnRegistry::new(),
+            logs: LogHub::new(),
         })
     }
 
@@ -428,30 +522,163 @@ impl Router {
         }
     }
 
-    pub fn evaluate(&self, dst: &Destination) -> RouteAction {
-        for rule in &self.rules {
-            match rule.action.as_deref() {
-                Some("sniff") => continue,
-                Some("reject") => {
-                    if self.matches(rule, dst) {
-                        return RouteAction::Reject;
+    /// Current Clash mode, canonical spelling ("Rule" default).
+    pub fn mode(&self) -> String {
+        self.mode.read().unwrap().clone()
+    }
+
+    /// Switch Clash mode (PATCH /configs). Case-insensitive for
+    /// the built-in modes; returns the canonical spelling stored.
+    pub fn set_mode(&self, mode: &str) -> String {
+        let normalized = normalize_mode(mode);
+        *self.mode.write().unwrap() = normalized.clone();
+        self.logs.info(format!("clash mode switched to {normalized}"));
+        normalized
+    }
+
+    /// Clash API secret, when configured.
+    pub fn secret(&self) -> Option<&str> {
+        self.secret.as_deref()
+    }
+
+    /// Mode names for GET /configs, lowercase Clash spelling:
+    /// the three built-ins plus any custom clash_mode values the
+    /// route rules reference.
+    pub fn mode_list(&self) -> Vec<String> {
+        fn collect(rules: &[RouteRule], out: &mut Vec<String>) {
+            for rule in rules {
+                for m in &rule.clash_mode {
+                    let lower = m.to_ascii_lowercase();
+                    if !out.contains(&lower) {
+                        out.push(lower);
                     }
                 }
-                Some("hijack-dns") => {
-                    if self.matches(rule, dst) {
-                        return RouteAction::HijackDns;
-                    }
-                }
-                _ => {
-                    if let Some(out) = &rule.outbound {
-                        if self.matches(rule, dst) {
-                            return RouteAction::Outbound(out.clone());
-                        }
-                    }
-                }
+                collect(&rule.rules, out);
             }
         }
-        RouteAction::Outbound(self.final_outbound.clone())
+        let mut list = vec![
+            "rule".to_string(),
+            "global".to_string(),
+            "direct".to_string(),
+        ];
+        collect(&self.rules, &mut list);
+        list
+    }
+
+    pub fn evaluate(&self, dst: &Destination) -> RouteAction {
+        self.evaluate_described(dst).action
+    }
+
+    /// Evaluate plus the Clash-style description of the rule that
+    /// decided it ("DomainSuffix" / "example.com", final falls
+    /// back to "Match" / "") for the connections panel.
+    pub fn evaluate_described(&self, dst: &Destination) -> RouteDecision {
+        for rule in &self.rules {
+            let action = match rule.action.as_deref() {
+                Some("sniff") => continue,
+                Some("reject") => RouteAction::Reject,
+                Some("hijack-dns") => RouteAction::HijackDns,
+                _ => match &rule.outbound {
+                    Some(out) => RouteAction::Outbound(out.clone()),
+                    None => continue,
+                },
+            };
+            if self.matches(rule, dst) {
+                let (rule_type, rule_payload) = self.describe_matched(rule, dst);
+                return RouteDecision {
+                    action,
+                    rule: rule_type,
+                    rule_payload,
+                };
+            }
+        }
+        RouteDecision {
+            action: RouteAction::Outbound(self.final_outbound.clone()),
+            rule: "Match".to_string(),
+            rule_payload: String::new(),
+        }
+    }
+
+    /// Clash GET /rules rows: (type, payload, proxy). Multi-value
+    /// conditions expand to one row per value; the final outbound
+    /// closes the list as Match.
+    pub fn rules_snapshot(&self) -> Vec<(String, String, String)> {
+        let mut rows = Vec::new();
+        for rule in &self.rules {
+            let proxy = rule
+                .outbound
+                .clone()
+                .or_else(|| rule.action.clone())
+                .unwrap_or_default();
+            for (rule_type, payload) in rule_entries(rule) {
+                rows.push((rule_type, payload, proxy.clone()));
+            }
+        }
+        rows.push((
+            "Match".to_string(),
+            String::new(),
+            self.final_outbound.clone(),
+        ));
+        rows
+    }
+
+    /// Description of a matched rule, preferring the condition
+    /// value that actually matched over the first listed value.
+    fn describe_matched(&self, rule: &RouteRule, dst: &Destination) -> (String, String) {
+        let domain = dst.effective_domain();
+        if let Some(d) = &domain {
+            if let Some(v) = rule.domain.iter().find(|x| x.eq_ignore_ascii_case(d)) {
+                return ("Domain".into(), v.clone());
+            }
+            let host = d.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(v) = rule.domain_suffix.iter().find(|s| {
+                let s = s.trim_start_matches('.').to_ascii_lowercase();
+                host == s || host.ends_with(&format!(".{s}"))
+            }) {
+                return ("DomainSuffix".into(), v.clone());
+            }
+            if let Some(v) = rule
+                .domain_keyword
+                .iter()
+                .find(|k| host.contains(&k.to_ascii_lowercase()))
+            {
+                return ("DomainKeyword".into(), v.clone());
+            }
+            if let Some(v) = rule.domain_regex.iter().find(|p| regex_match(p, d)) {
+                return ("DomainRegex".into(), v.clone());
+            }
+        }
+        if let Some(ip) = dst.effective_ip() {
+            if let Some(v) = rule.ip_cidr.iter().find(|c| cidr_contains(c, ip)) {
+                return ("IPCIDR".into(), v.clone());
+            }
+        }
+        if !rule.rule_set.is_empty() {
+            let ctx = MatchCtx {
+                domain: domain.as_deref(),
+                ip: dst.effective_ip(),
+                source_ip: dst.source_ip,
+                source_port: dst.source_port,
+                port: Some(dst.port),
+                network: Some(dst.network),
+                query_type: None,
+            };
+            if let Some(tag) = rule.rule_set.iter().find(|tag| {
+                self.rule_sets
+                    .get(tag.as_str())
+                    .map(|set| set.matches(&ctx))
+                    .unwrap_or(false)
+            }) {
+                return ("RuleSet".into(), tag.clone());
+            }
+        }
+        if rule.port.contains(&dst.port) {
+            return ("DstPort".into(), dst.port.to_string());
+        }
+        rule_entries(rule)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ("Match".into(), String::new()))
     }
 
     /// True when a sniff action rule applies to this connection.
@@ -478,6 +705,20 @@ impl Router {
     }
 
     fn matches_default(&self, rule: &RouteRule, dst: &Destination) -> bool {
+        // clash_mode gate: non-empty means the rule only applies
+        // in one of the listed Clash modes (case-insensitive).
+        // This is how Global/Direct switching is expressed:
+        // {"clash_mode":"Global","outbound":"proxy"} first.
+        if !rule.clash_mode.is_empty() {
+            let current = self.mode.read().unwrap();
+            if !rule
+                .clash_mode
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&current))
+            {
+                return false;
+            }
+        }
         if !rule.inbound.is_empty() && !rule.inbound.iter().any(|i| i == &dst.inbound) {
             return false;
         }
@@ -520,7 +761,9 @@ impl Router {
             }
         }
         let domain = dst.effective_domain();
-        let mut has_condition = !query_types.is_empty();
+        // A clash_mode-only rule (the Global/Direct switch) is a
+        // complete condition by itself once the gate above passed.
+        let mut has_condition = !query_types.is_empty() || !rule.clash_mode.is_empty();
         if !rule.domain.is_empty() {
             has_condition = true;
             match &domain {
@@ -936,6 +1179,73 @@ mod tests {
         assert!(!cidr_contains("10.0.0.1/32", "10.0.0.2".parse().unwrap()));
         assert!(cidr_contains("2001:db8::/32", "2001:db8::1".parse().unwrap()));
         assert!(!cidr_contains("2001:db8::/32", "2001:db9::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn clash_mode_gates_rules() {
+        let cfg = Config::parse(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"proxy","outbounds":["direct"]}],
+               "route":{"final":"proxy","rules":[
+                 {"clash_mode":"Global","outbound":"proxy"},
+                 {"clash_mode":["direct"],"outbound":"direct"},
+                 {"domain_suffix":["example.com"],"outbound":"direct"}]},
+               "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"s3cret"}}}"#,
+        )
+        .unwrap();
+        let r = Router::new(&cfg).unwrap();
+        assert_eq!(r.mode(), "Rule");
+        assert_eq!(r.secret(), Some("s3cret"));
+        // Rule mode: clash_mode rules skipped, domain rule applies.
+        assert_eq!(r.evaluate(&dst("www.example.com", 443, "tcp")), RouteAction::Outbound("direct".into()));
+        assert_eq!(r.evaluate(&dst("other.org", 443, "tcp")), RouteAction::Outbound("proxy".into()));
+        // Global (any case): everything via proxy, domain rule shadowed.
+        assert_eq!(r.set_mode("global"), "Global");
+        assert_eq!(r.evaluate(&dst("www.example.com", 443, "tcp")), RouteAction::Outbound("proxy".into()));
+        let d = r.evaluate_described(&dst("www.example.com", 443, "tcp"));
+        assert_eq!(d.rule, "ClashMode");
+        assert_eq!(d.rule_payload, "Global");
+        // Direct: everything direct.
+        assert_eq!(r.set_mode("DIRECT"), "Direct");
+        assert_eq!(r.evaluate(&dst("other.org", 443, "tcp")), RouteAction::Outbound("direct".into()));
+        assert_eq!(r.mode_list(), vec!["rule", "global", "direct"]);
+    }
+
+    #[test]
+    fn clash_default_mode_and_custom_mode() {
+        let cfg = Config::parse(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},{"type":"selector","tag":"proxy","outbounds":["direct"]}],
+               "route":{"final":"direct","rules":[
+                 {"clash_mode":"Gaming","domain_suffix":["game.example"],"outbound":"proxy"}]},
+               "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","default_mode":"global"}}}"#,
+        )
+        .unwrap();
+        let r = Router::new(&cfg).unwrap();
+        assert_eq!(r.mode(), "Global");
+        assert_eq!(r.secret(), None);
+        // Custom mode not active yet; also needs the domain to match.
+        assert_eq!(r.evaluate(&dst("www.game.example", 443, "tcp")), RouteAction::Outbound("direct".into()));
+        r.set_mode("gaming");
+        assert_eq!(r.mode(), "gaming");
+        assert_eq!(r.evaluate(&dst("www.game.example", 443, "tcp")), RouteAction::Outbound("proxy".into()));
+        assert_eq!(r.evaluate(&dst("other.org", 443, "tcp")), RouteAction::Outbound("direct".into()));
+        assert_eq!(r.mode_list(), vec!["rule", "global", "direct", "gaming"]);
+    }
+
+    #[test]
+    fn described_and_rules_snapshot() {
+        let r = router();
+        let d = r.evaluate_described(&dst("www.example.com", 443, "tcp"));
+        assert_eq!(d.action, RouteAction::Outbound("direct".into()));
+        assert_eq!(d.rule, "DomainSuffix");
+        assert_eq!(d.rule_payload, "example.com");
+        let d = r.evaluate_described(&dst("other.org", 443, "tcp"));
+        assert_eq!(d.rule, "Match");
+        assert_eq!(d.rule_payload, "");
+        let rows = r.rules_snapshot();
+        assert!(rows.contains(&("DomainSuffix".into(), "example.com".into(), "direct".into())));
+        assert!(rows.contains(&("IPCIDR".into(), "198.18.0.0/15".into(), "proxy".into())));
+        assert!(rows.contains(&("DstPort".into(), "53".into(), "direct".into())));
+        assert_eq!(rows.last().unwrap(), &("Match".into(), "".into(), "proxy".into()));
     }
 
     // ---- batch C: remote rule-set acceptance ----

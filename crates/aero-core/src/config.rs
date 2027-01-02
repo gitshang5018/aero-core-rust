@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::time::Duration;
 
 pub type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -76,6 +77,13 @@ pub struct Outbound {
     pub url: Option<String>,
     #[serde(default)]
     pub interval: Option<String>,
+    /// urltest: pause delay tests after the group has had no
+    /// connection use for this long (e.g. "30m"). Absent = never
+    /// pause (previous behaviour). Note tuic nodes also carry an
+    /// `idle_timeout` field; Config::parse copies it back into
+    /// `extra` for them, where the tuic client reads it.
+    #[serde(default)]
+    pub idle_timeout: Option<String>,
     #[serde(default)]
     pub tolerance: Option<u64>,
     #[serde(default)]
@@ -96,6 +104,64 @@ impl Outbound {
     pub fn is_placeholder_node(&self) -> bool {
         false
     }
+}
+
+/// Parse a sing-box duration string: one or more `<number><unit>`
+/// segments (ms/s/m/h/d), or a bare number meaning seconds.
+/// Returns None on any unparseable input.
+pub fn parse_duration_str(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let mut total_ms: u64 = 0;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let (num, tail) = rest.split_at(digits);
+        let num: u64 = num.parse().ok()?;
+        let (mult_ms, tail) = if let Some(t) = tail.strip_prefix("ms") {
+            (1u64, t)
+        } else if let Some(t) = tail.strip_prefix('s') {
+            (1_000, t)
+        } else if let Some(t) = tail.strip_prefix('m') {
+            (60_000, t)
+        } else if let Some(t) = tail.strip_prefix('h') {
+            (3_600_000, t)
+        } else if let Some(t) = tail.strip_prefix('d') {
+            (86_400_000, t)
+        } else {
+            return None;
+        };
+        total_ms = total_ms.checked_add(num.checked_mul(mult_ms)?)?;
+        rest = tail.trim_start();
+    }
+    Some(Duration::from_millis(total_ms))
+}
+
+/// urltest `interval` parsing, same semantics as the old main.rs
+/// helper: default 3m, unparseable falls back to 180s, floor 1s.
+pub fn parse_interval(s: Option<&str>) -> Duration {
+    match s {
+        None => Duration::from_secs(180),
+        Some(s) => parse_duration_str(s)
+            .unwrap_or_else(|| Duration::from_secs(180))
+            .max(Duration::from_secs(1)),
+    }
+}
+
+/// urltest `idle_timeout` parsing: absent, empty, zero or
+/// unparseable means "never pause" (None) — a typo must not
+/// silently stop delay tests. No 1s floor, so sub-second values
+/// stay exact.
+pub fn parse_idle_timeout(s: Option<&str>) -> Option<Duration> {
+    parse_duration_str(s?).filter(|d| !d.is_zero())
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -174,6 +240,11 @@ pub struct RouteRule {
     pub network: Vec<String>,
     #[serde(default, deserialize_with = "string_or_vec")]
     pub protocol: Vec<String>,
+    /// Clash API mode condition (sing-box `clash_mode`): the rule
+    /// only matches while the current Clash mode equals one of
+    /// these (case-insensitive, e.g. "Global" / "Direct").
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub clash_mode: Vec<String>,
     #[serde(default)]
     pub outbound: Option<String>,
     #[serde(default)]
@@ -219,6 +290,18 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config, BoxErr> {
         let mut cfg: Config =
             serde_json::from_str(text).map_err(|e| format!("config parse error: {e}"))?;
+        // `idle_timeout` is a typed Outbound field now (urltest), so
+        // it no longer lands in `extra`; tuic nodes read theirs from
+        // `extra`, copy it back for them.
+        for o in &mut cfg.outbounds {
+            if o.kind == "tuic" {
+                if let Some(v) = &o.idle_timeout {
+                    o.extra
+                        .entry("idle_timeout".to_string())
+                        .or_insert_with(|| Value::String(v.clone()));
+                }
+            }
+        }
         cfg.absorb_wireguard_endpoints();
         cfg.validate()?;
         Ok(cfg)
@@ -248,6 +331,7 @@ impl Config {
                 default: None,
                 url: None,
                 interval: None,
+                idle_timeout: None,
                 tolerance: None,
                 server: None,
                 server_port: None,
@@ -401,5 +485,48 @@ mod tests {
         assert!(!c.outbound("hy2").unwrap().is_placeholder_node());
         assert!(!c.outbound("tuic1").unwrap().is_placeholder_node());
         assert_eq!(c.outbound("proxy").unwrap().default.as_deref(), Some("HK2"));
+    }
+
+    #[test]
+    fn urltest_idle_timeout_and_duration_parsing() {
+        let c = Config::parse(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"},
+               {"type":"urltest","tag":"auto","outbounds":["direct"],"interval":"3m","idle_timeout":"30m"},
+               {"type":"tuic","tag":"tuic1","server":"192.0.2.3","server_port":443,"idle_timeout":"10s"}],
+               "route":{"final":"auto"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.outbound("auto").unwrap().idle_timeout.as_deref(),
+            Some("30m")
+        );
+        // tuic keeps reading idle_timeout from extra
+        assert_eq!(
+            c.outbound("tuic1").unwrap().extra["idle_timeout"].as_str(),
+            Some("10s")
+        );
+        // parse_interval: old main.rs semantics
+        assert_eq!(parse_interval(None), Duration::from_secs(180));
+        assert_eq!(parse_interval(Some("3m")), Duration::from_secs(180));
+        assert_eq!(parse_interval(Some("90s")), Duration::from_secs(90));
+        assert_eq!(parse_interval(Some("500ms")), Duration::from_secs(1));
+        assert_eq!(parse_interval(Some("garbage")), Duration::from_secs(180));
+        // parse_idle_timeout: absent/zero/garbage = never pause
+        assert_eq!(parse_idle_timeout(None), None);
+        assert_eq!(parse_idle_timeout(Some("")), None);
+        assert_eq!(parse_idle_timeout(Some("0s")), None);
+        assert_eq!(parse_idle_timeout(Some("garbage")), None);
+        assert_eq!(
+            parse_idle_timeout(Some("30m")),
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(
+            parse_idle_timeout(Some("1h30m")),
+            Some(Duration::from_secs(5400))
+        );
+        assert_eq!(
+            parse_idle_timeout(Some("500ms")),
+            Some(Duration::from_millis(500))
+        );
     }
 }

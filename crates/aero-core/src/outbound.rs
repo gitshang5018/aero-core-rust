@@ -1,7 +1,8 @@
 //! Outbound dispatch: direct, selector/urltest resolution, node
 //! protocols (vless/vmess/trojan/shadowsocks/socks/http, hysteria2,
 //! tsubasa, tuic, anytls, wireguard endpoint).
-use crate::config::{BoxErr, Config, Outbound};
+use crate::cache::CacheStore;
+use crate::config::{parse_idle_timeout, BoxErr, Config, Outbound};
 use crate::stream::{boxed, BoxStream};
 use crate::tls::TlsOptions;
 use crate::transport::TransportOptions;
@@ -16,6 +17,20 @@ pub struct Outbounds {
     order: Vec<String>,
     /// selector/urltest tag -> currently selected member tag
     selected: Mutex<HashMap<String, String>>,
+    /// selector/urltest tag -> last connection use (resolve/dial
+    /// through the group). Seeded at construction so a urltest
+    /// group gets its initial delay test before idle_timeout can
+    /// pause it. Delay tests and select() do not touch this.
+    group_last_used: Mutex<HashMap<String, Instant>>,
+    /// cache_file store for selector persistence; set via
+    /// attach_cache after construction (main.rs wiring).
+    cache: Mutex<Option<Arc<CacheStore>>>,
+    /// experimental.cache_file.store_selected, captured by
+    /// attach_cache; false until then.
+    store_selected: Mutex<bool>,
+    /// Serializes snapshot+save of selector choices so a slower
+    /// earlier select cannot overwrite a newer one on disk.
+    selected_persist_lock: Mutex<()>,
     /// last measured delay per tag (ms), -1 unknown
     delays: Mutex<HashMap<String, i64>>,
     /// Lazily created hysteria2 clients by tag (phase 3 batch 1);
@@ -38,6 +53,7 @@ impl Outbounds {
         let mut map = HashMap::new();
         let mut order = Vec::new();
         let mut selected = HashMap::new();
+        let mut group_last_used = HashMap::new();
         for o in &cfg.outbounds {
             order.push(o.tag().to_string());
             if matches!(o.kind.as_str(), "selector" | "urltest") {
@@ -47,6 +63,7 @@ impl Outbounds {
                     .filter(|d| o.outbounds.contains(d))
                     .unwrap_or_else(|| o.outbounds[0].clone());
                 selected.insert(o.tag().to_string(), cur);
+                group_last_used.insert(o.tag().to_string(), Instant::now());
             }
             map.insert(o.tag().to_string(), o.clone());
         }
@@ -54,6 +71,10 @@ impl Outbounds {
             map,
             order,
             selected: Mutex::new(selected),
+            group_last_used: Mutex::new(group_last_used),
+            cache: Mutex::new(None),
+            store_selected: Mutex::new(false),
+            selected_persist_lock: Mutex::new(()),
             delays: Mutex::new(HashMap::new()),
             hy2_clients: Mutex::new(HashMap::new()),
             tuic_clients: Mutex::new(HashMap::new()),
@@ -86,11 +107,124 @@ impl Outbounds {
         if !o.outbounds.iter().any(|m| m == member) {
             return Err(format!("{member} is not a member of {group}").into());
         }
+        let is_selector = o.kind == "selector";
         self.selected
             .lock()
             .unwrap()
             .insert(group.to_string(), member.to_string());
+        // Persist selector choices only: a urltest group's
+        // selection is automatic (and changes on every switch),
+        // sing-box store_selected covers selectors.
+        if is_selector {
+            self.persist_selected();
+        }
         Ok(())
+    }
+
+    /// Attach the cache_file store after construction: captures
+    /// the store_selected switch and, when on, restores saved
+    /// selector choices (entries for unknown groups, urltest
+    /// groups, or members that no longer exist are ignored).
+    /// Returns how many choices were restored. Call once, before
+    /// serving; main.rs owns the wiring.
+    pub fn attach_cache(&self, cache: Arc<CacheStore>) -> usize {
+        let enabled = cache.store_selected();
+        *self.store_selected.lock().unwrap() = enabled;
+        *self.cache.lock().unwrap() = Some(cache.clone());
+        if !enabled {
+            return 0;
+        }
+        let saved = cache.load_selected();
+        let mut restored = 0;
+        let mut selected = self.selected.lock().unwrap();
+        for (group, member) in saved {
+            let valid = self
+                .map
+                .get(&group)
+                .map(|o| o.kind == "selector" && o.outbounds.contains(&member))
+                .unwrap_or(false);
+            if valid {
+                selected.insert(group, member);
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    /// Snapshot all current selector choices to the cache sidecar.
+    /// Noop unless attach_cache saw store_selected on. A write
+    /// failure is logged, never fails the select itself.
+    fn persist_selected(&self) {
+        if !*self.store_selected.lock().unwrap() {
+            return;
+        }
+        let Some(cache) = self.cache.lock().unwrap().clone() else {
+            return;
+        };
+        let _guard = self.selected_persist_lock.lock().unwrap();
+        let snapshot: HashMap<String, String> = self
+            .selected
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(group, _)| {
+                self.map
+                    .get(*group)
+                    .map(|o| o.kind == "selector")
+                    .unwrap_or(false)
+            })
+            .map(|(g, m)| (g.clone(), m.clone()))
+            .collect();
+        if let Err(e) = cache.save_selected(&snapshot) {
+            eprintln!("[aero-core] cache: save selected failed: {e}");
+        }
+    }
+
+    /// Mark a selector/urltest group as used by a connection now.
+    /// Called from resolve() for every group in the chain, so
+    /// dial_tcp/dial_udp (and inbound resolve) all count; delay
+    /// tests dial members directly and do not. Unknown or
+    /// non-group tags are ignored.
+    pub fn touch_group(&self, tag: &str) {
+        if self
+            .map
+            .get(tag)
+            .map(|o| matches!(o.kind.as_str(), "selector" | "urltest"))
+            .unwrap_or(false)
+        {
+            self.group_last_used
+                .lock()
+                .unwrap()
+                .insert(tag.to_string(), Instant::now());
+        }
+    }
+
+    /// True when the group has had no connection use for at least
+    /// `idle` (urltest idle_timeout: pause delay tests). A zero
+    /// idle never pauses; a group with no recorded use counts as
+    /// idle. Groups are seeded at construction, so a fresh group
+    /// is not idle until `idle` after startup.
+    pub fn group_idle(&self, tag: &str, idle: Duration) -> bool {
+        if idle.is_zero() {
+            return false;
+        }
+        match self.group_last_used.lock().unwrap().get(tag) {
+            Some(at) => at.elapsed() >= idle,
+            None => true,
+        }
+    }
+
+    /// group_idle using the group's configured idle_timeout;
+    /// absent/zero/unparseable idle_timeout means never idle.
+    pub fn group_idle_configured(&self, tag: &str) -> bool {
+        match self
+            .map
+            .get(tag)
+            .and_then(|o| parse_idle_timeout(o.idle_timeout.as_deref()))
+        {
+            Some(idle) => self.group_idle(tag, idle),
+            None => false,
+        }
     }
     pub fn set_delay(&self, tag: &str, ms: i64) {
         self.delays.lock().unwrap().insert(tag.to_string(), ms);
@@ -206,6 +340,9 @@ impl Outbounds {
                 .ok_or_else(|| format!("outbound not found: {cur}"))?;
             match o.kind.as_str() {
                 "selector" | "urltest" => {
+                    // Connection use of this group (urltest
+                    // idle_timeout); nested groups each count.
+                    self.touch_group(&cur);
                     cur = self
                         .selected(&cur)
                         .ok_or_else(|| format!("selector {cur} has no selection"))?;
@@ -852,5 +989,134 @@ mod tests {
         assert_eq!(obs.resolve("proxy").unwrap(), "direct");
         assert!(obs.select("proxy", "nope").is_err());
         assert!(obs.select("direct", "n1").is_err());
+    }
+
+    fn group_cfg(cache_json: &str) -> Config {
+        Config::parse(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}},
+               {{"type":"vless","tag":"n1","server":"example.com","server_port":443}},
+               {{"type":"urltest","tag":"auto","outbounds":["direct","n1"],"idle_timeout":"30m"}},
+               {{"type":"selector","tag":"proxy","outbounds":["auto","n1"],"default":"n1"}}],
+               "route":{{"final":"proxy"}},
+               "experimental":{{"cache_file":{cache_json}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn backdate(obs: &Outbounds, tag: &str, ago: Duration) {
+        obs.group_last_used
+            .lock()
+            .unwrap()
+            .insert(tag.to_string(), Instant::now() - ago);
+    }
+
+    #[test]
+    fn group_idle_touch_and_resolve() {
+        let cfg = group_cfg(r#"{"enabled":false}"#);
+        let obs = Outbounds::new(&cfg);
+        // seeded at construction: not idle right away
+        assert!(!obs.group_idle("auto", Duration::from_secs(1800)));
+        assert!(!obs.group_idle_configured("auto"));
+        // no idle_timeout configured on proxy: never idle
+        backdate(&obs, "proxy", Duration::from_secs(7200));
+        assert!(!obs.group_idle_configured("proxy"));
+        // idle after idle_timeout without use
+        backdate(&obs, "auto", Duration::from_secs(1801));
+        assert!(obs.group_idle("auto", Duration::from_secs(1800)));
+        assert!(obs.group_idle_configured("auto"));
+        // zero idle never pauses; unknown group counts as idle
+        assert!(!obs.group_idle("auto", Duration::ZERO));
+        assert!(obs.group_idle("nope", Duration::from_secs(1)));
+        // select() is not connection use
+        obs.select("auto", "n1").unwrap();
+        assert!(obs.group_idle_configured("auto"));
+        // touch resumes
+        obs.touch_group("auto");
+        assert!(!obs.group_idle_configured("auto"));
+        // resolve through selector -> urltest touches both groups
+        obs.select("proxy", "auto").unwrap();
+        backdate(&obs, "auto", Duration::from_secs(7200));
+        backdate(&obs, "proxy", Duration::from_secs(7200));
+        assert_eq!(obs.resolve("proxy").unwrap(), "n1");
+        assert!(!obs.group_idle("auto", Duration::from_secs(1800)));
+        assert!(!obs.group_idle("proxy", Duration::from_secs(1800)));
+        // resolving a concrete member does not touch its group
+        backdate(&obs, "auto", Duration::from_secs(7200));
+        assert_eq!(obs.resolve("n1").unwrap(), "n1");
+        assert!(obs.group_idle_configured("auto"));
+    }
+
+    #[test]
+    fn selector_persistence_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("aero-outbound-selected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_json = format!(
+            r#"{{"enabled":true,"path":"{}/cache.db","store_selected":true}}"#,
+            dir.display()
+        );
+        let cfg = group_cfg(&cache_json);
+
+        // first run: attach (nothing saved), switch selector
+        let obs = Outbounds::new(&cfg);
+        assert_eq!(obs.attach_cache(CacheStore::open(&cfg).unwrap()), 0);
+        obs.select("proxy", "auto").unwrap();
+        // urltest auto-selection must not be persisted
+        obs.select("auto", "n1").unwrap();
+
+        // restart: selector restored, urltest back to first member
+        let obs2 = Outbounds::new(&cfg);
+        assert_eq!(obs2.attach_cache(CacheStore::open(&cfg).unwrap()), 1);
+        assert_eq!(obs2.selected("proxy").as_deref(), Some("auto"));
+        assert_eq!(obs2.selected("auto").as_deref(), Some("direct"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selector_persistence_off_and_invalid_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("aero-outbound-selected-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // store_selected on: seed sidecar with junk entries
+        let cache_json = format!(
+            r#"{{"enabled":true,"path":"{}/cache.db","store_selected":true}}"#,
+            dir.display()
+        );
+        let cfg = group_cfg(&cache_json);
+        let cache = CacheStore::open(&cfg).unwrap();
+        let mut junk = HashMap::new();
+        junk.insert("proxy".to_string(), "gone".to_string()); // member removed
+        junk.insert("auto".to_string(), "n1".to_string()); // urltest: ignored
+        junk.insert("nope".to_string(), "n1".to_string()); // unknown group
+        cache.save_selected(&junk).unwrap();
+        let obs = Outbounds::new(&cfg);
+        assert_eq!(obs.attach_cache(cache), 0);
+        assert_eq!(obs.selected("proxy").as_deref(), Some("n1")); // default kept
+
+        // store_selected off (default): attach restores nothing and
+        // select writes nothing, even with a sidecar present
+        let cache_json_off = format!(
+            r#"{{"enabled":true,"path":"{}/cache.db"}}"#,
+            dir.display()
+        );
+        let cfg_off = group_cfg(&cache_json_off);
+        let obs_off = Outbounds::new(&cfg_off);
+        assert_eq!(obs_off.attach_cache(CacheStore::open(&cfg_off).unwrap()), 0);
+        obs_off.select("proxy", "auto").unwrap();
+        let obs_off2 = Outbounds::new(&cfg_off);
+        assert_eq!(obs_off2.attach_cache(CacheStore::open(&cfg_off).unwrap()), 0);
+        assert_eq!(obs_off2.selected("proxy").as_deref(), Some("n1"));
+        // and the sidecar still holds only the seeded junk
+        assert_eq!(
+            CacheStore::open(&cfg)
+                .unwrap()
+                .load_selected()
+                .get("proxy")
+                .map(String::as_str),
+            Some("gone")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

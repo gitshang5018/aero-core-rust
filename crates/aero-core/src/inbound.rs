@@ -5,10 +5,21 @@ use crate::config::BoxErr;
 use crate::dns::DnsEngine;
 use crate::outbound::Outbounds;
 use crate::router::{Destination, RouteAction, Router};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+/// Connection registry + log hub for the Clash API. Declared here
+/// (path points at src/conn.rs) so main.rs needs no new `mod`
+/// line; the coordinator may later move it to `mod conn;` in
+/// main.rs and update the `crate::inbound::conn` imports.
+#[path = "conn.rs"]
+pub mod conn;
+
+use conn::{ConnGuard, ConnMetadata, TrackedStream};
+pub use conn::ConnRegistry;
 
 pub struct Context {
     pub router: Router,
@@ -16,22 +27,95 @@ pub struct Context {
     pub dns: Arc<DnsEngine>,
 }
 
+impl Context {
+    /// Preferred construction. The Clash connection registry and
+    /// log hub live on `Router` (built from the config, including
+    /// clash_api default_mode/secret), so no extra field is
+    /// needed here and the struct-literal form keeps working.
+    #[allow(dead_code)] // for the coordinator's main.rs switch-over
+    pub fn new(router: Router, outbounds: Arc<Outbounds>, dns: Arc<DnsEngine>) -> Context {
+        Context {
+            router,
+            outbounds,
+            dns,
+        }
+    }
+}
+
 pub enum DialOutcome {
     Stream(crate::stream::BoxStream),
     HijackDns,
 }
 
+/// Outbound chain for the Clash panel, concrete node first and
+/// the routed selector last (e.g. ["HK2", "proxy"]).
+pub fn outbound_chains(ctx: &Context, tag: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cur = tag.to_string();
+    for _ in 0..16 {
+        chain.push(cur.clone());
+        match ctx.outbounds.selected(&cur) {
+            Some(next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+fn conn_metadata(dst: &Destination, fakeip: bool) -> ConnMetadata {
+    let host_is_ip = dst.host.parse::<IpAddr>().is_ok();
+    ConnMetadata {
+        network: dst.network.to_string(),
+        inbound: dst.inbound.clone(),
+        source_ip: dst.source_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+        source_port: dst.source_port.unwrap_or(0),
+        destination_ip: if host_is_ip {
+            dst.host.clone()
+        } else {
+            String::new()
+        },
+        host: dst.effective_domain().unwrap_or_default(),
+        destination_port: dst.port,
+        dns_mode: if fakeip { "fake-ip" } else { "normal" }.to_string(),
+    }
+}
+
 /// Recover FakeIP domain, evaluate route, dial the chosen outbound.
+/// A successful dial is registered in the Clash connection
+/// registry and the stream wrapped in `TrackedStream`, so every
+/// TCP path through here (mixed/socks/http, direct, tproxy, TUN)
+/// is counted and can be closed from the panel; dropping the
+/// stream unregisters it.
 pub async fn route_and_dial(ctx: &Context, dst: &mut Destination) -> Result<DialOutcome, BoxErr> {
+    let mut fakeip = false;
     if dst.domain.is_none() {
         if let Ok(ip) = dst.host.parse::<IpAddr>() {
+            if ctx.dns.is_fakeip(ip) {
+                fakeip = true;
+            }
             if let Some(domain) = ctx.dns.fakeip_domain(ip) {
                 dst.domain = Some(domain);
+                fakeip = true;
             }
         }
     }
-    match ctx.router.evaluate(dst) {
-        RouteAction::Reject => Err("blocked by route rule".into()),
+    let decision = ctx.router.evaluate_described(dst);
+    match decision.action {
+        RouteAction::Reject => {
+            ctx.router.logs.warning(format!(
+                "[{}] {} --> {}:{} blocked by {} {}",
+                dst.network.to_uppercase(),
+                dst.source_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
+                dst.effective_domain().unwrap_or_else(|| dst.host.clone()),
+                dst.port,
+                decision.rule,
+                decision.rule_payload
+            ));
+            Err("blocked by route rule".into())
+        }
         RouteAction::HijackDns => Ok(DialOutcome::HijackDns),
         RouteAction::Outbound(tag) => {
             let mut dial_host = dst.host.clone();
@@ -56,7 +140,25 @@ pub async fn route_and_dial(ctx: &Context, dst: &mut Destination) -> Result<Dial
                 }
             }
             let stream = ctx.outbounds.dial_tcp(&tag, &dial_host, dst.port).await?;
-            Ok(DialOutcome::Stream(stream))
+            let guard = ctx.router.conns.register(
+                conn_metadata(dst, fakeip),
+                outbound_chains(ctx, &tag),
+                decision.rule,
+                decision.rule_payload,
+            );
+            ctx.router.logs.info(format!(
+                "[{}] {} --> {}:{} using {}",
+                dst.network.to_uppercase(),
+                dst.source_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default(),
+                dst.effective_domain().unwrap_or_else(|| dst.host.clone()),
+                dst.port,
+                tag
+            ));
+            Ok(DialOutcome::Stream(crate::stream::boxed(
+                TrackedStream::new(stream, guard),
+            )))
         }
     }
 }
@@ -73,11 +175,52 @@ async fn sniff_into(stream: &TcpStream, ctx: &Context, dst: &mut Destination) {
     }
 }
 
-async fn relay(
-    mut client: TcpStream,
-    mut remote: crate::stream::BoxStream,
-) -> Result<(), BoxErr> {
-    tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
+/// One relay direction: copy until EOF, then half-close the
+/// write side so the peer sees FIN while the opposite direction
+/// keeps flowing. Errors (including Clash-API close, surfaced by
+/// `TrackedStream`) abort the whole relay.
+async fn copy_direction<R, W>(mut read: R, mut write: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = read.read(&mut buf).await?;
+        if n == 0 {
+            let _ = write.shutdown().await;
+            return Ok(());
+        }
+        write.write_all(&buf[..n]).await?;
+    }
+}
+
+/// Bidirectional relay with correct half-close handling. Byte
+/// counting and external close live in the `TrackedStream`
+/// wrapping `remote` (see route_and_dial): reads there are
+/// download, writes upload, and a panel close makes both fail,
+/// which terminates the relay here. The two directions run as
+/// separate tasks so a blocked write in one direction never
+/// stalls the other (the copy_bidirectional deadlock shape).
+async fn relay(client: TcpStream, remote: crate::stream::BoxStream) -> Result<(), BoxErr> {
+    let (client_read, client_write) = client.into_split();
+    let (remote_read, remote_write) = tokio::io::split(remote);
+    let mut up = tokio::spawn(copy_direction(client_read, remote_write));
+    let mut down = tokio::spawn(copy_direction(remote_read, client_write));
+    tokio::select! {
+        r = &mut up => {
+            match r {
+                Ok(Ok(())) => { let _ = down.await; }
+                _ => { down.abort(); }
+            }
+        }
+        r = &mut down => {
+            match r {
+                Ok(Ok(())) => { let _ = up.await; }
+                _ => { up.abort(); }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -122,6 +265,7 @@ pub async fn serve_mixed(
         tokio::spawn(async move {
             if let Err(e) = handle(stream, peer, &tag, &ctx).await {
                 eprintln!("[aero-core] connection error: {e}");
+                ctx.router.logs.warning(format!("connection error: {e}"));
             }
         });
     }
@@ -272,6 +416,9 @@ async fn udp_associate(
     // (recreated if routing switches to a different HY2 outbound).
     let mut hy2_session: Option<std::sync::Arc<crate::outbound::UdpSession>> = None;
     let mut hy2_tag: Option<String> = None;
+    // Clash panel flows for this associate, keyed by destination.
+    // Guards unregister on drop (associate end / panel close).
+    let mut flows: HashMap<(String, u16), ConnGuard> = HashMap::new();
     loop {
         let hy2_recv = hy2_session.clone();
         tokio::select! {
@@ -303,7 +450,19 @@ async fn udp_associate(
                 let sniffed = crate::sniff::sniff_udp(&data);
                 dst.protocol = sniffed.protocol;
                 dst.domain = sniffed.domain;
-                let action = ctx.router.evaluate(&dst);
+                // FakeIP recovery for routing + panel metadata,
+                // mirroring route_and_dial (TCP).
+                let mut fakeip = false;
+                if dst.domain.is_none() {
+                    if let Ok(ip) = host.parse::<IpAddr>() {
+                        if ctx.dns.is_fakeip(ip) {
+                            fakeip = true;
+                            dst.domain = ctx.dns.fakeip_domain(ip);
+                        }
+                    }
+                }
+                let decision = ctx.router.evaluate_described(&dst);
+                let action = &decision.action;
                 if crate::protocol_hy2::debug_enabled() {
                     eprintln!(
                         "[aero-core] socks udp {from} -> {host}:{port} {}B route={}",
@@ -315,7 +474,7 @@ async fn udp_associate(
                         }
                     );
                 }
-                match action {
+                match decision.action {
                     RouteAction::Reject => continue,
                     RouteAction::HijackDns => {
                         if let Some(resp) = ctx.dns.handle(&data, &ctx.router, &ctx.outbounds).await {
@@ -324,8 +483,36 @@ async fn udp_associate(
                         }
                     }
                     RouteAction::Outbound(tag) => {
-                        let concrete = ctx.outbounds.resolve(&tag).unwrap_or(tag);
+                        let concrete = ctx.outbounds.resolve(&tag).unwrap_or_else(|_| tag.clone());
                         let kind = ctx.outbounds.get(&concrete).map(|o| o.kind.clone()).unwrap_or_default();
+                        let supported = kind == "direct"
+                            || matches!(kind.as_str(), "hysteria2" | "tsubasa" | "tuic" | "anytls" | "wireguard");
+                        // Register/count the flow in the Clash
+                        // panel. A panel-closed flow drops this
+                        // packet and unregisters; the next packet
+                        // starts a fresh flow.
+                        let flow_key = (host.clone(), port);
+                        if flows.get(&flow_key).map(|g| g.is_closed()).unwrap_or(false) {
+                            flows.remove(&flow_key);
+                            continue;
+                        }
+                        if supported && !flows.contains_key(&flow_key) {
+                            let guard = ctx.router.conns.register(
+                                conn_metadata(&dst, fakeip),
+                                outbound_chains(ctx, &tag),
+                                decision.rule.clone(),
+                                decision.rule_payload.clone(),
+                            );
+                            ctx.router.logs.info(format!(
+                                "[UDP] {} --> {}:{} using {}",
+                                from.ip(),
+                                dst.effective_domain().unwrap_or_else(|| host.clone()),
+                                port,
+                                tag
+                            ));
+                            flows.insert(flow_key.clone(), guard);
+                        }
+                        let flow = flows.get(&flow_key).map(|g| g.entry().clone());
                         // Destination domain/FakeIP: resolve real IP via
                         // kernel DNS (tsubasa IP tunnel + direct need it;
                         // hy2 could take the domain, IP is fine too).
@@ -353,7 +540,11 @@ async fn udp_associate(
                                 .unwrap_or_else(|| host.clone())
                         };
                         if kind == "direct" {
-                            let _ = outbound.send_to(&data, (send_host.as_str(), port)).await;
+                            if outbound.send_to(&data, (send_host.as_str(), port)).await.is_ok() {
+                                if let Some(entry) = &flow {
+                                    entry.add_upload(data.len() as u64);
+                                }
+                            }
                         } else if matches!(kind.as_str(), "hysteria2" | "tsubasa" | "tuic" | "anytls" | "wireguard") {
                             if hy2_session.is_none() || hy2_tag.as_deref() != Some(concrete.as_str()) {
                                 match ctx.outbounds.dial_udp(&concrete).await {
@@ -369,12 +560,19 @@ async fn udp_associate(
                                 }
                             }
                             if let Some(session) = &hy2_session {
-                                if let Err(e) = session.send_to(&send_host, port, &data).await {
-                                    eprintln!("[aero-core] udp via outbound {concrete}: {e}");
-                                    // Dead connection: drop the session
-                                    // so the next packet re-dials.
-                                    hy2_session = None;
-                                    hy2_tag = None;
+                                match session.send_to(&send_host, port, &data).await {
+                                    Ok(()) => {
+                                        if let Some(entry) = &flow {
+                                            entry.add_upload(data.len() as u64);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[aero-core] udp via outbound {concrete}: {e}");
+                                        // Dead connection: drop the session
+                                        // so the next packet re-dials.
+                                        hy2_session = None;
+                                        hy2_tag = None;
+                                    }
                                 }
                             }
                         } else {
@@ -385,6 +583,7 @@ async fn udp_associate(
             }
             r = outbound.recv_from(&mut obuf) => {
                 let (n, from) = r?;
+                count_udp_download(ctx, &flows, &from.ip().to_string(), from.port(), n as u64);
                 if let Some(client) = client_addr {
                     let pkt = socks_udp_packet(&from.ip().to_string(), from.port(), &obuf[..n]);
                     let _ = relay.send_to(&pkt, client).await;
@@ -407,6 +606,7 @@ async fn udp_associate(
                             }
                             // Source is "host:port"; split for the SOCKS header.
                             let (src_host, src_port) = split_host_port(&host, 0);
+                            count_udp_download(ctx, &flows, &src_host, src_port, data.len() as u64);
                             let pkt = socks_udp_packet(&src_host, src_port, &data);
                             let _ = relay.send_to(&pkt, client).await;
                         }
@@ -422,6 +622,28 @@ async fn udp_associate(
                 if matches!(r, Ok(0) | Err(_)) { return Ok(()); }
             }
         }
+    }
+}
+
+/// Attribute a UDP reply to its panel flow: exact destination
+/// match first, then the only flow when unambiguous (replies to
+/// a domain destination come back from a resolved IP), else
+/// registry totals only.
+fn count_udp_download(
+    ctx: &Context,
+    flows: &HashMap<(String, u16), ConnGuard>,
+    src_host: &str,
+    src_port: u16,
+    n: u64,
+) {
+    if let Some(guard) = flows.get(&(src_host.to_string(), src_port)) {
+        guard.add_download(n);
+    } else if flows.len() == 1 {
+        if let Some(guard) = flows.values().next() {
+            guard.add_download(n);
+        }
+    } else {
+        ctx.router.conns.count_download(n);
     }
 }
 
@@ -675,6 +897,7 @@ pub async fn serve_direct(
                 handle_direct_tcp(stream, peer, &tag, oh, override_port, port, &ctx).await
             {
                 eprintln!("[aero-core] connection error: {e}");
+                ctx.router.logs.warning(format!("connection error: {e}"));
             }
         });
     }
@@ -769,6 +992,7 @@ pub async fn serve_tproxy(
             tokio::spawn(async move {
                 if let Err(e) = handle_tproxy_tcp(stream, peer, &tag, &ctx).await {
                     eprintln!("[aero-core] connection error: {e}");
+                    ctx.router.logs.warning(format!("connection error: {e}"));
                 }
             });
         }
@@ -1050,6 +1274,161 @@ mod tests {
         assert_eq!(split_host_port("example.com", 443), ("example.com".into(), 443));
         assert_eq!(split_host_port("[2001:db8::1]:8443", 443), ("2001:db8::1".into(), 8443));
         assert_eq!(split_host_port("[2001:db8::1]", 443), ("2001:db8::1".into(), 443));
+    }
+
+    #[tokio::test]
+    async fn relay_half_close_and_counting() {
+        // Client sends, half-closes; remote must see EOF, still be
+        // able to reply, and the relay ends when remote closes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+
+        let reg = ConnRegistry::new();
+        let guard = reg.register(
+            ConnMetadata {
+                network: "tcp".into(),
+                inbound: "mixed-in".into(),
+                ..Default::default()
+            },
+            vec!["direct".into()],
+            "Match".into(),
+            "".into(),
+        );
+        let entry = guard.entry().clone();
+        let (mut remote_peer, remote_mine) = tokio::io::duplex(1024);
+        let remote = crate::stream::boxed(TrackedStream::new(remote_mine, guard));
+        let relay_task = tokio::spawn(relay(accepted, remote));
+
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        remote_peer.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"ping");
+        remote_peer.write_all(b"pong!").await.unwrap();
+        remote_peer.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"pong!");
+        tokio::time::timeout(std::time::Duration::from_secs(5), relay_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.upload(), 4);
+        assert_eq!(entry.download(), 5);
+        assert_eq!(reg.totals(), (4, 5));
+        assert_eq!(reg.count(), 0, "guard dropped with the stream");
+    }
+
+    #[tokio::test]
+    async fn relay_terminates_on_panel_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let reg = ConnRegistry::new();
+        let guard = reg.register(
+            ConnMetadata::default(),
+            vec!["direct".into()],
+            "Match".into(),
+            "".into(),
+        );
+        let id = guard.id().to_string();
+        let (_remote_peer, remote_mine) = tokio::io::duplex(1024);
+        let remote = crate::stream::boxed(TrackedStream::new(remote_mine, guard));
+        let relay_task = tokio::spawn(relay(accepted, remote));
+        // Both directions idle; panel close must wake the parked
+        // read (waker registration in conn.rs) and end the relay
+        // without any peer traffic.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(reg.close(&id));
+        tokio::time::timeout(std::time::Duration::from_secs(5), relay_task)
+            .await
+            .expect("relay must terminate after panel close")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires UDP loopback"]
+    async fn udp_associate_registers_and_counts_flow() {
+        // Full path: SOCKS5 UDP associate -> direct outbound ->
+        // UDP echo, with the flow visible in the registry.
+        let cfg = crate::config::Config::parse(
+            r#"{"inbounds":[{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":2080}],
+                "outbounds":[{"type":"direct","tag":"direct"}],
+                "route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let ctx = Context::new(
+            Router::new(&cfg).unwrap(),
+            Arc::new(Outbounds::new(&cfg)),
+            Arc::new(DnsEngine::new(&cfg).unwrap()),
+        );
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, from)) = echo.recv_from(&mut buf).await else {
+                    return;
+                };
+                let mut resp = b"u:".to_vec();
+                resp.extend_from_slice(&buf[..n]);
+                let _ = echo.send_to(&resp, from).await;
+            }
+        });
+
+        // TCP control connection pair for the associate.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, peer) = listener.accept().await.unwrap();
+        let ctx = Arc::new(ctx);
+        let associate = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                udp_associate(accepted, peer, "mixed-in", &ctx).await
+            })
+        };
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0);
+        let bnd_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+        let udp_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt = vec![0, 0, 0, 0x01, 127, 0, 0, 1];
+        pkt.extend_from_slice(&echo_addr.port().to_be_bytes());
+        pkt.extend_from_slice(b"pingudp");
+        udp_client
+            .send_to(&pkt, ("127.0.0.1", bnd_port))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            udp_client.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(buf[..n].ends_with(b"u:pingudp"), "{:?}", &buf[..n]);
+
+        let snap = ctx.router.conns.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].metadata.network, "udp");
+        assert_eq!(snap[0].metadata.destination_port, echo_addr.port());
+        assert_eq!(snap[0].chains, vec!["direct".to_string()]);
+        assert_eq!(snap[0].upload(), 7);
+        assert_eq!(snap[0].download(), 9);
+        assert_eq!(ctx.router.conns.totals(), (7, 9));
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), associate).await;
+        assert_eq!(ctx.router.conns.count(), 0, "flows unregister at associate end");
     }
 
     #[test]

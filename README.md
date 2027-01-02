@@ -209,3 +209,17 @@ CI（GitHub Actions）构建 linux amd64 + arm64 musl 并发布 artifact/release
 
 GPL-3.0-or-later。tsubasa 相关代码（阶段 3）另受 PolyForm
 Noncommercial 1.0.0 约束，隔离在独立 crate 中。
+
+### v0.12.0 常用功能补齐（GPT-6.3 评估排序）
+
+- Clash API 面板完整接口：真实 `/connections`（连接列表、累计
+  上下行、DELETE 单连接/全部）、`/traffic` 与 `/logs`
+  （WebSocket + chunked）、`/rules`、`/configs` 模式读写、
+  secret 鉴权
+- `clash_mode` 路由规则 + `default_mode`（Rule/Global/Direct）
+- 配置热重载：SIGHUP 或配置文件变更自动重建，坏配置拒绝
+  并保持旧配置运行
+- selector 选择持久化（cache_file `store_selected`）
+- DNS `strategy`（prefer_ipv4/prefer_ipv6/ipv4_only/ipv6_only，
+  全局与 server 级）
+- urltest `idle_timeout`（组空闲暂停测速）

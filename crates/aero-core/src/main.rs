@@ -52,7 +52,7 @@ async fn run() -> Result<(), BoxErr> {
         "version" | "--version" | "-v" => {
             println!("aero-core {}", env!("CARGO_PKG_VERSION"));
             println!(
-                "aero-features: mixed,selector,urltest,clash-api,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,utls,tun,dns,fakeip,hosts,dhcp,remote-ruleset,cache-file,sniff,tproxy,hysteria2,tuic,anytls,wireguard{}",
+                "aero-features: mixed,selector,urltest,clash-api-panel,clash-mode,hot-reload,vless,vmess,trojan,shadowsocks,socks,http,ws,grpc,httpupgrade,xhttp,reality,vision,utls,tun,dns,fakeip,hosts,dhcp,remote-ruleset,cache-file,sniff,tproxy,hysteria2,tuic,anytls,wireguard{}",
                 if cfg!(feature = "tsubasa") {
                     ",tsubasa-udp-obfs-fec"
                 } else {
@@ -68,24 +68,7 @@ async fn run() -> Result<(), BoxErr> {
                 .map(|w| w[1].clone())
                 .ok_or_else(|| format!("missing -c <config.json>\n{}", usage()))?;
             let cfg = Config::load(&path)?;
-            // Unsupported-by-design features must fail loudly in check,
-            // never silently half-work (Tailscale / ACME deferred).
-            for ep in &cfg.endpoints {
-                let kind = ep.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                if kind == "tailscale" {
-                    return Err("unsupported: tailscale endpoint is deferred, remove it or use sing-box-aero".into());
-                }
-            }
-            if cfg.certificate.is_some() {
-                return Err("unsupported: certificate/ACME is deferred, remove it or use sing-box-aero".into());
-            }
-            // Tsubasa nodes with options this build does not implement
-            // (faketcp, look, via, also/ports) fail here, not at dial.
-            tls::validate_tls_fingerprints(&cfg)?;
-            inbound_tun::validate_tun_inbounds(&cfg)?;
-            outbound::validate_hy2_outbounds(&cfg)?;
-            outbound::validate_batch_a_outbounds(&cfg)?;
-            outbound::validate_tsubasa_outbounds(&cfg)?;
+            validate_config(&cfg)?;
             if cmd == "check" {
                 // Check validates and loads cache/initial_path only;
                 // it never fetches remote rule-sets.
@@ -100,15 +83,115 @@ async fn run() -> Result<(), BoxErr> {
                 );
                 return Ok(());
             }
-            serve(cfg).await
+            serve(&path, cfg).await
         }
         _ => Err(usage().into()),
     }
 }
 
-async fn serve(cfg: Config) -> Result<(), BoxErr> {
-    let cache = cache::CacheStore::open(&cfg)?;
-    let router = Router::new_with_cache(&cfg, cache.clone())?;
+
+fn validate_config(cfg: &Config) -> Result<(), BoxErr> {
+    // Unsupported-by-design features must fail loudly, never
+    // silently half-work (Tailscale / ACME deferred).
+    for ep in &cfg.endpoints {
+        let kind = ep.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+        if kind == "tailscale" {
+            return Err("unsupported: tailscale endpoint is deferred, remove it or use sing-box-aero".into());
+        }
+    }
+    if cfg.certificate.is_some() {
+        return Err("unsupported: certificate/ACME is deferred, remove it or use sing-box-aero".into());
+    }
+    tls::validate_tls_fingerprints(cfg)?;
+    inbound_tun::validate_tun_inbounds(cfg)?;
+    outbound::validate_hy2_outbounds(cfg)?;
+    outbound::validate_batch_a_outbounds(cfg)?;
+    outbound::validate_tsubasa_outbounds(cfg)?;
+    Ok(())
+}
+
+fn config_mtime(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Hot reload: SIGHUP (unix) or config file mtime change rebuilds
+/// the whole generation (inbounds/outbounds/dns/router/clash).
+/// The new config is loaded and validated first; a bad config
+/// keeps the old generation running. Existing connections are
+/// closed on reload (listeners rebind).
+async fn serve(path: &str, mut cfg: Config) -> Result<(), BoxErr> {
+    let mut mtime = config_mtime(path);
+    loop {
+        let mut tasks = start_generation(&cfg).await?;
+        loop {
+            match wait_wake(path, &mut mtime).await {
+                Wake::Shutdown => {
+                    for t in tasks.drain(..) { t.abort(); }
+                    eprintln!("[aero-core] shutting down");
+                    return Ok(());
+                }
+                Wake::Reload => match Config::load(path).and_then(|c| validate_config(&c).map(|_| c)) {
+                    Ok(new_cfg) => {
+                        for t in tasks.drain(..) { t.abort(); }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        eprintln!("[aero-core] config reloaded");
+                        cfg = new_cfg;
+                        mtime = config_mtime(path);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[aero-core] reload rejected, keeping current config: {e}");
+                        mtime = config_mtime(path);
+                    }
+                },
+            }
+        }
+    }
+}
+
+async fn wait_wake(path: &str, mtime: &mut Option<std::time::SystemTime>) -> Wake {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Wake::Shutdown,
+                _ = async { match &mut term { Some(t) => { t.recv().await; } None => std::future::pending().await } } => return Wake::Shutdown,
+                _ = async { match &mut hup { Some(h) => { h.recv().await; } None => std::future::pending().await } } => return Wake::Reload,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    let now = config_mtime(path);
+                    if now.is_some() && now != *mtime {
+                        // debounce partial writes
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        return Wake::Reload;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Wake::Shutdown,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    let now = config_mtime(path);
+                    if now.is_some() && now != *mtime {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        return Wake::Reload;
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum Wake { Shutdown, Reload }
+
+async fn start_generation(cfg: &Config) -> Result<Vec<tokio::task::JoinHandle<Result<(), BoxErr>>>, BoxErr> {
+    let cache = cache::CacheStore::open(cfg)?;
+    let router = Router::new_with_cache(cfg, cache.clone())?;
     let placeholders: Vec<&str> = cfg
         .outbounds
         .iter()
@@ -122,8 +205,12 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
             placeholders.join(", ")
         );
     }
-    let outbounds = Arc::new(Outbounds::new(&cfg));
-    let dns = Arc::new(dns::DnsEngine::new_with_cache(&cfg, cache)?);
+    let outbounds = Arc::new(Outbounds::new(cfg));
+    let restored = outbounds.attach_cache(cache.clone());
+    if restored > 0 {
+        eprintln!("[aero-core] cache: restored {restored} selector choice(s)");
+    }
+    let dns = Arc::new(dns::DnsEngine::new_with_cache(cfg, cache)?);
     outbounds.set_dns(dns.clone());
     // Remote rule-sets: initial fetch (no-cache path) before
     // serving, timed updates with backoff in background.
@@ -227,40 +314,9 @@ async fn serve(cfg: Config) -> Result<(), BoxErr> {
     if tasks.is_empty() {
         return Err("no servable inbounds in config".into());
     }
-    // SIGTERM (service stop) and Ctrl-C both shut down promptly;
-    // tasks are dropped with the runtime, well inside 3s.
-    #[cfg(unix)]
-    {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
-    eprintln!("[aero-core] shutting down");
-    Ok(())
+    Ok(tasks)
 }
 
-
-fn parse_interval(s: Option<&str>) -> std::time::Duration {
-    let s = s.unwrap_or("3m");
-    let (num, mult) = if let Some(n) = s.strip_suffix("ms") {
-        (n, 1u64)
-    } else if let Some(n) = s.strip_suffix('s') {
-        (n, 1000)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60_000)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3_600_000)
-    } else {
-        (s, 1000)
-    };
-    let ms = num.parse::<u64>().unwrap_or(180) * mult;
-    std::time::Duration::from_millis(ms.max(1000))
-}
 
 /// urltest auto-selection: periodically delay-test members (bounded
 /// concurrency), keep current selection within tolerance of the best.
@@ -269,10 +325,17 @@ async fn urltest_loop(group: config::Outbound, ctx: Arc<Context>) {
         .url
         .clone()
         .unwrap_or_else(|| "https://cp.cloudflare.com/generate_204".into());
-    let interval = parse_interval(group.interval.as_deref());
+    let interval = config::parse_interval(group.interval.as_deref());
+    let idle_timeout = config::parse_idle_timeout(group.idle_timeout.as_deref());
     let tolerance = group.tolerance.unwrap_or(50);
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     loop {
+        if let Some(idle) = idle_timeout {
+            if ctx.outbounds.group_idle(group.tag(), idle) {
+                tokio::time::sleep(interval.min(std::time::Duration::from_secs(10))).await;
+                continue;
+            }
+        }
         let mut results: Vec<(String, u64)> = Vec::new();
         // bounded concurrency: batches of 4 delay tests
         for chunk in group.outbounds.chunks(4) {

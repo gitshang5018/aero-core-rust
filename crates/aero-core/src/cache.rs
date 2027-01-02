@@ -29,6 +29,9 @@ pub struct CacheOptions {
     pub path: String,
     pub cache_id: Option<String>,
     pub store_fakeip: bool,
+    /// experimental.cache_file.store_selected: persist selector
+    /// choices across restarts (sing-box default false).
+    pub store_selected: bool,
 }
 
 impl CacheOptions {
@@ -46,6 +49,9 @@ impl CacheOptions {
                 .to_string(),
             cache_id: get("cache_id").and_then(|x| x.as_str()).map(String::from),
             store_fakeip: get("store_fakeip")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            store_selected: get("store_selected")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false),
         }
@@ -92,6 +98,9 @@ struct State {
     fakeip: Option<FakeIpState>,
     #[serde(default)]
     rule_sets: HashMap<String, SavedRuleSetJson>,
+    /// selector tag -> selected member tag (store_selected).
+    #[serde(default)]
+    selected: HashMap<String, String>,
 }
 
 pub struct CacheStore {
@@ -194,6 +203,9 @@ impl CacheStore {
     pub fn store_fakeip(&self) -> bool {
         self.options.enabled && self.options.store_fakeip
     }
+    pub fn store_selected(&self) -> bool {
+        self.options.enabled && self.options.store_selected
+    }
 
     fn persist(&self) -> Result<(), BoxErr> {
         let Some(sidecar) = &self.sidecar else {
@@ -285,6 +297,30 @@ impl CacheStore {
             let mut state = self.state.lock().unwrap();
             state.version = 1;
             state.fakeip = Some(fakeip);
+        }
+        self.persist()
+    }
+
+    /// Saved selector choices (selector tag -> member tag). Empty
+    /// unless cache_file.enabled && store_selected.
+    pub fn load_selected(&self) -> HashMap<String, String> {
+        if !self.store_selected() {
+            return HashMap::new();
+        }
+        self.state.lock().unwrap().selected.clone()
+    }
+
+    /// Replace all saved selector choices in one atomic sidecar
+    /// write (same persist path as FakeIP/rule-sets; other state
+    /// in the sidecar is preserved).
+    pub fn save_selected(&self, selected: &HashMap<String, String>) -> Result<(), BoxErr> {
+        if !self.store_selected() {
+            return Ok(());
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.version = 1;
+            state.selected = selected.clone();
         }
         self.persist()
     }
@@ -928,6 +964,53 @@ mod tests {
         let st3 = store3.fakeip_state().unwrap();
         assert_eq!(st3.mappings.len(), 3);
         assert_eq!(st3.next4.as_deref(), Some("198.18.0.12"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_selected_roundtrip_and_default_off() {
+        let dir = std::env::temp_dir().join(format!("aero-cache-selected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let cfg_with = |store_selected: &str| {
+            Config::parse(&format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+                    "experimental":{{"cache_file":{{"enabled":true,"path":"{}"{store_selected}}}}}}}"#,
+                path.display()
+            ))
+            .unwrap()
+        };
+        // default false (sing-box): save is a noop, load empty
+        let store = CacheStore::open(&cfg_with("")).unwrap();
+        assert!(!store.store_selected());
+        let mut selected = HashMap::new();
+        selected.insert("proxy".to_string(), "HK2".to_string());
+        store.save_selected(&selected).unwrap();
+        assert!(store.load_selected().is_empty());
+
+        // enabled: persists across reopen, other state untouched
+        let cfg = cfg_with(r#","store_selected":true"#);
+        let store = CacheStore::open(&cfg).unwrap();
+        assert!(store.store_selected());
+        store
+            .save_rule_set(
+                "geosite-cn",
+                &SavedRuleSet {
+                    content: b"SRS".to_vec(),
+                    last_updated: 1,
+                    etag: String::new(),
+                    url_hash: Vec::new(),
+                },
+            )
+            .unwrap();
+        store.save_selected(&selected).unwrap();
+        let store2 = CacheStore::open(&cfg).unwrap();
+        assert_eq!(store2.load_selected(), selected);
+        assert!(store2.rule_set("geosite-cn").is_some());
+        // replacing with an empty map clears saved choices
+        store2.save_selected(&HashMap::new()).unwrap();
+        assert!(CacheStore::open(&cfg).unwrap().load_selected().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

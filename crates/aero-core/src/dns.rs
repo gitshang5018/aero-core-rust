@@ -43,6 +43,10 @@ pub struct DnsServer {
     /// hosts: {domain: ip | [ip, ...]} exact entries.
     #[serde(default)]
     pub predefined: Option<serde_json::Value>,
+    /// Per-server strategy override (prefer_ipv4 / prefer_ipv6 /
+    /// ipv4_only / ipv6_only); falls back to dns.strategy.
+    #[serde(default)]
+    pub strategy: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -82,6 +86,54 @@ where
             _ => None,
         })
         .collect())
+}
+
+/// sing-box dns strategy (global `dns.strategy`, overridable per
+/// server): prefer_* orders dual-stack results with that family
+/// first; *_only suppresses the other family entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsStrategy {
+    PreferIpv4,
+    PreferIpv6,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DnsStrategy {
+    pub fn parse(s: &str) -> Option<DnsStrategy> {
+        Some(match s {
+            "prefer_ipv4" => DnsStrategy::PreferIpv4,
+            "prefer_ipv6" => DnsStrategy::PreferIpv6,
+            "ipv4_only" => DnsStrategy::Ipv4Only,
+            "ipv6_only" => DnsStrategy::Ipv6Only,
+            _ => return None,
+        })
+    }
+    /// Whether an A (1) / AAAA (28) query may be answered at all.
+    /// Other qtypes are never blocked by strategy.
+    pub fn allows_qtype(&self, qtype: u16) -> bool {
+        match self {
+            DnsStrategy::Ipv4Only => qtype != 28,
+            DnsStrategy::Ipv6Only => qtype != 1,
+            _ => true,
+        }
+    }
+    pub fn is_prefer(&self) -> bool {
+        matches!(self, DnsStrategy::PreferIpv4 | DnsStrategy::PreferIpv6)
+    }
+}
+
+/// Apply a strategy to a dual-stack result list: *_only filters
+/// the other family out, prefer_* stable-sorts the preferred
+/// family first (order within a family is preserved).
+pub fn apply_strategy(strategy: DnsStrategy, mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    match strategy {
+        DnsStrategy::Ipv4Only => ips.retain(|ip| ip.is_ipv4()),
+        DnsStrategy::Ipv6Only => ips.retain(|ip| ip.is_ipv6()),
+        DnsStrategy::PreferIpv4 => ips.sort_by_key(|ip| !ip.is_ipv4()),
+        DnsStrategy::PreferIpv6 => ips.sort_by_key(|ip| !ip.is_ipv6()),
+    }
+    ips
 }
 
 pub fn qtype_from_name(s: &str) -> Option<u16> {
@@ -394,6 +446,8 @@ pub struct DnsEngine {
     servers: HashMap<String, DnsServer>,
     rules: Vec<DnsRule>,
     final_server: Option<String>,
+    /// Global dns.strategy; a server's own strategy overrides it.
+    strategy: Option<DnsStrategy>,
     default_resolver: Option<String>,
     fakeip: Mutex<FakeIp>,
     cache: Mutex<HashMap<(String, u16), (Instant, Vec<u8>)>>,
@@ -411,6 +465,7 @@ impl DnsEngine {
         let mut servers = HashMap::new();
         let mut rules = Vec::new();
         let mut final_server = None;
+        let mut strategy = None;
         let mut hosts = HashMap::new();
         let mut fakeip = FakeIp {
             v4_range: None,
@@ -444,6 +499,11 @@ impl DnsEngine {
                 if server.kind == "hosts" {
                     hosts.insert(tag.clone(), Hosts::from_server(&server));
                 }
+                if let Some(s) = &server.strategy {
+                    if DnsStrategy::parse(s).is_none() {
+                        eprintln!("[aero-core] dns server {tag}: unknown strategy {s:?}, ignoring");
+                    }
+                }
                 servers.insert(tag, server);
             }
             for v in &dns.rules {
@@ -452,6 +512,12 @@ impl DnsEngine {
                 rules.push(rule);
             }
             final_server = dns.final_server.clone();
+            if let Some(s) = &dns.strategy {
+                strategy = DnsStrategy::parse(s);
+                if strategy.is_none() {
+                    eprintln!("[aero-core] dns: unknown strategy {s:?}, ignoring");
+                }
+            }
         }
         // FakeIP persistence: cache_file.enabled && store_fakeip.
         // State may come from our sidecar or the one-time Go bbolt
@@ -475,6 +541,7 @@ impl DnsEngine {
             servers,
             rules,
             final_server,
+            strategy,
             default_resolver,
             fakeip: Mutex::new(fakeip),
             cache: Mutex::new(HashMap::new()),
@@ -704,6 +771,16 @@ impl DnsEngine {
         Some(build_response(query, 2, &[]))
     }
 
+    /// Effective strategy for a server: its own `strategy` field
+    /// wins over the global dns.strategy.
+    fn effective_strategy(&self, server: &DnsServer) -> Option<DnsStrategy> {
+        server
+            .strategy
+            .as_deref()
+            .and_then(DnsStrategy::parse)
+            .or(self.strategy)
+    }
+
     async fn query_server(
         &self,
         tag: &str,
@@ -714,6 +791,14 @@ impl DnsEngine {
         outbounds: &Arc<Outbounds>,
     ) -> Option<Vec<u8>> {
         let server = self.servers.get(tag)?;
+        // ipv4_only/ipv6_only: the suppressed family gets NOERROR
+        // with no answers (same shape as fakeip/hosts answering a
+        // family they have nothing for), before cache or upstream.
+        if let Some(strategy) = self.effective_strategy(server) {
+            if !strategy.allows_qtype(qtype) {
+                return Some(build_response(query, 0, &[]));
+            }
+        }
         if server.kind == "fakeip" {
             let ttl = rule.rewrite_ttl.unwrap_or(60);
             let allocated = {
@@ -984,11 +1069,53 @@ impl DnsEngine {
         }
     }
 
+    /// One qtype through the candidate servers in order; first
+    /// server with a non-empty, non-FakeIP answer wins.
+    async fn resolve_real_qtype(
+        &self,
+        domain: &str,
+        qtype: u16,
+        tags: &[String],
+        outbounds: &Arc<Outbounds>,
+    ) -> Vec<IpAddr> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in domain.trim_end_matches('.').split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&qtype.to_be_bytes());
+        query.extend_from_slice(&1u16.to_be_bytes());
+        for tag in tags {
+            let rule = DnsRule::default();
+            if let Some(resp) = self
+                .query_server(tag, &query, domain, qtype, &rule, outbounds)
+                .await
+            {
+                let ips: Vec<IpAddr> = parse_answers(&resp)
+                    .into_iter()
+                    .filter(|ip| !self.is_fakeip(*ip))
+                    .collect();
+                if !ips.is_empty() {
+                    return ips;
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Resolve a domain to real IPs through the kernel DNS config,
     /// never the system resolver (on the router that returns FakeIP).
     /// Order: route.default_domain_resolver, then non-fakeip servers
     /// with direct/no detour, then final. FakeIP-range answers are
-    /// discarded. A first, then AAAA.
+    /// discarded.
+    ///
+    /// Strategy: the global dns.strategy governs here, falling back
+    /// to the first candidate server's own strategy when no global
+    /// is set (per-server *_only is additionally enforced inside
+    /// query_server). prefer_* queries both families and orders the
+    /// preferred one first; *_only queries only the allowed family;
+    /// no strategy keeps the old A-then-AAAA, first-hit behaviour.
     pub async fn resolve_real(
         &self,
         domain: &str,
@@ -1016,32 +1143,59 @@ impl DnsEngine {
         if let Some(t) = &self.final_server {
             push(t);
         }
-        for qtype in [1u16, 28] {
-            let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-            for label in domain.trim_end_matches('.').split('.') {
-                query.push(label.len() as u8);
-                query.extend_from_slice(label.as_bytes());
+        let strategy = self.strategy.or_else(|| {
+            tags.first()
+                .and_then(|t| self.servers.get(t))
+                .and_then(|s| s.strategy.as_deref())
+                .and_then(DnsStrategy::parse)
+        });
+        match strategy {
+            Some(strategy) if strategy.is_prefer() => {
+                // Preferred family first, then the other; merge and
+                // order so dialers see the preferred family first
+                // but still have the other as fallback.
+                let order: [u16; 2] = if strategy == DnsStrategy::PreferIpv6 {
+                    [28, 1]
+                } else {
+                    [1, 28]
+                };
+                let mut ips = Vec::new();
+                for qtype in order {
+                    for ip in self
+                        .resolve_real_qtype(domain, qtype, &tags, outbounds)
+                        .await
+                    {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                apply_strategy(strategy, ips)
             }
-            query.push(0);
-            query.extend_from_slice(&qtype.to_be_bytes());
-            query.extend_from_slice(&1u16.to_be_bytes());
-            for tag in &tags {
-                let rule = DnsRule::default();
-                if let Some(resp) = self
-                    .query_server(tag, &query, domain, qtype, &rule, outbounds)
-                    .await
-                {
-                    let ips: Vec<IpAddr> = parse_answers(&resp)
-                        .into_iter()
-                        .filter(|ip| !self.is_fakeip(*ip))
-                        .collect();
+            Some(strategy) => {
+                // ipv4_only / ipv6_only: only the allowed family.
+                let qtype = if strategy == DnsStrategy::Ipv6Only {
+                    28
+                } else {
+                    1
+                };
+                let ips = self
+                    .resolve_real_qtype(domain, qtype, &tags, outbounds)
+                    .await;
+                apply_strategy(strategy, ips)
+            }
+            None => {
+                for qtype in [1u16, 28] {
+                    let ips = self
+                        .resolve_real_qtype(domain, qtype, &tags, outbounds)
+                        .await;
                     if !ips.is_empty() {
                         return ips;
                     }
                 }
+                Vec::new()
             }
         }
-        Vec::new()
     }
 
     pub async fn resolve(
@@ -1253,6 +1407,131 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(rule.rule.rules[0].query_types(), vec![1, 28]);
+    }
+
+    #[test]
+    fn strategy_parse_filter_and_sort() {
+        assert_eq!(DnsStrategy::parse("prefer_ipv4"), Some(DnsStrategy::PreferIpv4));
+        assert_eq!(DnsStrategy::parse("prefer_ipv6"), Some(DnsStrategy::PreferIpv6));
+        assert_eq!(DnsStrategy::parse("ipv4_only"), Some(DnsStrategy::Ipv4Only));
+        assert_eq!(DnsStrategy::parse("ipv6_only"), Some(DnsStrategy::Ipv6Only));
+        assert_eq!(DnsStrategy::parse(""), None);
+        assert_eq!(DnsStrategy::parse("prefer-ipv4"), None);
+
+        assert!(!DnsStrategy::Ipv4Only.allows_qtype(28));
+        assert!(DnsStrategy::Ipv4Only.allows_qtype(1));
+        assert!(DnsStrategy::Ipv4Only.allows_qtype(65)); // HTTPS untouched
+        assert!(!DnsStrategy::Ipv6Only.allows_qtype(1));
+        assert!(DnsStrategy::Ipv6Only.allows_qtype(28));
+        assert!(DnsStrategy::PreferIpv4.allows_qtype(28));
+
+        let ips: Vec<IpAddr> = ["2001:db8::1", "192.0.2.1", "2001:db8::2", "192.0.2.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let v4: Vec<IpAddr> = ["192.0.2.1", "192.0.2.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let v6: Vec<IpAddr> = ["2001:db8::1", "2001:db8::2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(apply_strategy(DnsStrategy::Ipv4Only, ips.clone()), v4);
+        assert_eq!(apply_strategy(DnsStrategy::Ipv6Only, ips.clone()), v6);
+        // prefer: preferred family first, stable within family
+        let mut expect = v4.clone();
+        expect.extend(v6.clone());
+        assert_eq!(apply_strategy(DnsStrategy::PreferIpv4, ips.clone()), expect);
+        let mut expect = v6;
+        expect.extend(v4);
+        assert_eq!(apply_strategy(DnsStrategy::PreferIpv6, ips), expect);
+    }
+
+    #[tokio::test]
+    async fn strategy_only_suppresses_family_and_server_overrides() {
+        // global ipv4_only: AAAA via fakeip final is NOERROR/empty,
+        // A still allocated
+        let cfg = engine_cfg(
+            r#""servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48"}],
+               "final":"dns-fakeip","strategy":"ipv4_only""#,
+            r#"{"enabled":false}"#,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        let resp = engine
+            .handle(&query("example.com", 28), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(resp[3] & 0x0f, 0, "suppressed family is NOERROR");
+        assert!(parse_answers(&resp).is_empty());
+        let resp = engine
+            .handle(&query("example.com", 1), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(parse_first_a(&resp), Some("198.18.0.1".parse().unwrap()));
+
+        // server-level ipv6_only overrides global ipv4_only
+        let cfg = engine_cfg(
+            r#""servers":[{"type":"fakeip","tag":"dns-fakeip","inet4_range":"198.18.0.0/15","inet6_range":"2001:2::/48","strategy":"ipv6_only"}],
+               "final":"dns-fakeip","strategy":"ipv4_only""#,
+            r#"{"enabled":false}"#,
+        );
+        let cache = CacheStore::open(&cfg).unwrap();
+        let router = Router::new_with_cache(&cfg, cache.clone()).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        let resp = engine
+            .handle(&query("example.com", 1), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(resp[3] & 0x0f, 0);
+        assert!(
+            parse_answers(&resp).is_empty(),
+            "server strategy wins over global"
+        );
+        let resp = engine
+            .handle(&query("example.com", 28), &router, &outbounds)
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_answers(&resp),
+            vec!["2001:2::1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn strategy_resolve_real_dual_stack_order() {
+        let hosts = r#""servers":[{"type":"hosts","tag":"dns-hosts","predefined":{"dual.lan":["10.10.10.2","fd00::2"]}}],
+               "final":"dns-hosts""#;
+        for (strategy, expect) in [
+            ("prefer_ipv6", vec!["fd00::2", "10.10.10.2"]),
+            ("prefer_ipv4", vec!["10.10.10.2", "fd00::2"]),
+            ("ipv4_only", vec!["10.10.10.2"]),
+            ("ipv6_only", vec!["fd00::2"]),
+        ] {
+            let cfg = engine_cfg(
+                &format!(r#"{hosts},"strategy":"{strategy}""#),
+                r#"{"enabled":false}"#,
+            );
+            let cache = CacheStore::open(&cfg).unwrap();
+            let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+            let outbounds = Arc::new(Outbounds::new(&cfg));
+            let ips = engine.resolve_real("dual.lan", &outbounds).await;
+            let expect: Vec<IpAddr> = expect.iter().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(ips, expect, "strategy {strategy}");
+        }
+        // no strategy: old A-first single-family behaviour
+        let cfg = engine_cfg(hosts, r#"{"enabled":false}"#);
+        let cache = CacheStore::open(&cfg).unwrap();
+        let engine = DnsEngine::new_with_cache(&cfg, cache).unwrap();
+        let outbounds = Arc::new(Outbounds::new(&cfg));
+        assert_eq!(
+            engine.resolve_real("dual.lan", &outbounds).await,
+            vec!["10.10.10.2".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]
