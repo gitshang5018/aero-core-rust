@@ -227,11 +227,13 @@ impl CacheStore {
             return None;
         }
         let state = self.state.lock().unwrap();
-        state.rule_sets.get(tag).map(|s| SavedRuleSet {
-            content: b64_decode(&s.content_b64).unwrap_or_default(),
-            last_updated: s.last_updated,
-            etag: s.etag.clone(),
-            url_hash: b64_decode(&s.url_hash_b64).unwrap_or_default(),
+        state.rule_sets.get(tag).and_then(|s| {
+            Some(SavedRuleSet {
+                content: b64_decode(&s.content_b64)?,
+                last_updated: s.last_updated,
+                etag: s.etag.clone(),
+                url_hash: b64_decode(&s.url_hash_b64)?,
+            })
         })
     }
 

@@ -77,7 +77,7 @@ where
     Ok(values
         .iter()
         .filter_map(|v| match v {
-            serde_json::Value::Number(n) => n.as_u64().map(|n| n as u16),
+            serde_json::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
             serde_json::Value::String(s) => qtype_from_name(s),
             _ => None,
         })
@@ -925,7 +925,9 @@ impl DnsEngine {
                     .map_err(|_| "dns tcp timeout")??;
                 let len = u16::from_be_bytes(len_buf) as usize;
                 let mut resp = vec![0u8; len];
-                stream.read_exact(&mut resp).await?;
+                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut resp))
+                    .await
+                    .map_err(|_| "dns tcp timeout")??;
                 Ok(resp)
             }
             "https" => {
@@ -945,7 +947,16 @@ impl DnsEngine {
                 loop {
                     match tokio::time::timeout(Duration::from_secs(5), tls.read(&mut chunk)).await {
                         Ok(Ok(0)) => break,
-                        Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+                        Ok(Ok(n)) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            // DNS message max 64 KiB + headers; a
+                            // streaming upstream must not grow this
+                            // without bound (per-read timeout only
+                            // bounds idle gaps).
+                            if raw.len() > 128 * 1024 {
+                                return Err("doh response too large".into());
+                            }
+                        }
                         // Servers often close without TLS close_notify;
                         // keep whatever body already arrived.
                         Ok(Err(_)) if !raw.is_empty() => break,

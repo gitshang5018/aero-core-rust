@@ -1603,6 +1603,7 @@ struct FragBuf {
     frag_count: u8,
     parts: Vec<Option<Vec<u8>>>,
     received: usize,
+    bytes: usize,
     addr: String,
     created: Instant,
 }
@@ -1667,15 +1668,21 @@ impl Hy2Conn {
                     frag_count: msg.frag_count,
                     parts: vec![None; msg.frag_count as usize],
                     received: 0,
+                    bytes: 0,
                     addr: msg.addr.clone(),
                     created: Instant::now(),
                 });
             if entry.frag_count != msg.frag_count {
                 return;
             }
-            let slot = &mut entry.parts[msg.frag_id as usize];
-            if slot.is_none() {
-                *slot = Some(msg.payload.to_vec());
+            if entry.parts[msg.frag_id as usize].is_none() {
+                // Reassembled UDP payload cannot exceed 65535.
+                if entry.bytes + msg.payload.len() > 65535 {
+                    frags.remove(&(msg.session_id, msg.packet_id));
+                    return;
+                }
+                entry.bytes += msg.payload.len();
+                entry.parts[msg.frag_id as usize] = Some(msg.payload.to_vec());
                 entry.received += 1;
             }
             if entry.received == entry.frag_count as usize {

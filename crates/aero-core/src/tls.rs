@@ -155,7 +155,12 @@ pub async fn wrap(
             reality: Some(crate::tls_reality::RealityParams { public_key, short_id }),
             insecure: opts.insecure,
         };
-        let (s, a, flag) = crate::tls_reality::connect(stream, &sni, &alpn, &params).await?;
+        let (s, a, flag) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::tls_reality::connect(stream, &sni, &alpn, &params),
+        )
+        .await
+        .map_err(|_| "reality handshake timeout")??;
         return Ok((s, a, flag));
     }
     if !opts.enabled {
@@ -182,16 +187,25 @@ pub async fn wrap(
             reality: None,
             insecure: opts.insecure,
         };
-        return crate::tls_reality::connect(stream, &sni, &alpn, &params).await;
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::tls_reality::connect(stream, &sni, &alpn, &params),
+        )
+        .await
+        .map_err(|_| "utls handshake timeout".into())
+        .and_then(|r| r);
     }
     let config = client_config(&alpn, opts.insecure);
     let connector = tokio_rustls::TlsConnector::from(config);
     let server_name = ServerName::try_from(sni.clone())
         .map_err(|e| format!("bad tls server_name {sni}: {e}"))?;
-    let tls = connector
-        .connect(server_name, stream)
-        .await
-        .map_err(|e| format!("tls handshake with {sni}: {e}"))?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .map_err(|_| format!("tls handshake with {sni}: timeout"))?
+    .map_err(|e| format!("tls handshake with {sni}: {e}"))?;
     let negotiated = tls
         .get_ref()
         .1
@@ -201,6 +215,9 @@ pub async fn wrap(
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    if s.trim_end_matches('=').len() % 4 == 1 {
+        return None;
+    }
     let mut vals = Vec::new();
     for c in s.trim_end_matches('=').chars() {
         let v = match c {

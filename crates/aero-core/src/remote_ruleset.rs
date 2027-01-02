@@ -291,9 +291,11 @@ fn parse_response(raw: &[u8]) -> Result<FetchOnce, BoxErr> {
                 .map(|v| v.to_ascii_lowercase().contains("chunked"))
                 .unwrap_or(false)
             {
-                dechunk(body)
+                dechunk_strict(body)?
             } else if let Some(len) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
-                body.get(..len).unwrap_or(body).to_vec()
+                body.get(..len)
+                    .ok_or("rule-set http: body shorter than content-length")?
+                    .to_vec()
             } else {
                 body.to_vec()
             };
@@ -311,6 +313,39 @@ fn parse_response(raw: &[u8]) -> Result<FetchOnce, BoxErr> {
             Ok(FetchOnce::Redirect(location))
         }
         other => Err(format!("rule-set http status {other}").into()),
+    }
+}
+
+/// Strict chunked decoding for rule-set downloads: any framing
+/// error rejects the whole body (the previous set stays in place)
+/// instead of silently truncating.
+fn dechunk_strict(body: &[u8]) -> Result<Vec<u8>, BoxErr> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let pos = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("rule-set http: chunked body truncated")?;
+        let size_text = String::from_utf8_lossy(&rest[..pos]).into_owned();
+        let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or(""), 16)
+            .map_err(|_| "rule-set http: bad chunk size")?;
+        if size == 0 {
+            return Ok(out);
+        }
+        let start = pos + 2;
+        let end = start
+            .checked_add(size)
+            .filter(|e| *e + 2 <= rest.len())
+            .ok_or("rule-set http: chunked body truncated")?;
+        if &rest[end..end + 2] != b"\r\n" {
+            return Err("rule-set http: chunk missing CRLF".into());
+        }
+        out.extend_from_slice(&rest[start..end]);
+        if out.len() > MAX_CONTENT {
+            return Err("rule-set content too large".into());
+        }
+        rest = &rest[end + 2..];
     }
 }
 
@@ -405,6 +440,12 @@ mod tests {
             FetchOnce::Done(FetchOutcome::NotModified)
         ));
         let raw = b"HTTP/1.1 500 Server Error\r\n\r\n";
+        assert!(parse_response(raw).is_err());
+        // Truncated chunked / content-length bodies are rejected,
+        // not silently shortened.
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        assert!(parse_response(raw).is_err());
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
         assert!(parse_response(raw).is_err());
         // chunked
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";

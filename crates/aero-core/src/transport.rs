@@ -159,7 +159,9 @@ pub async fn read_http_head(stream: &mut BoxStream) -> Result<(String, Vec<u8>),
         if buf.len() > 65536 {
             return Err("http response head too large".into());
         }
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(&mut chunk))
+            .await
+            .map_err(|_| "http handshake head timeout")??;
         if n == 0 {
             return Err("connection closed during http handshake".into());
         }
@@ -219,6 +221,14 @@ impl WsStream {
             }
             len = u64::from_be_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
             off += 8;
+        }
+        // A single frame must not buffer unboundedly while waiting
+        // for its payload to arrive.
+        if len > 16 * 1024 * 1024 {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ws frame too large",
+            )));
         }
         let mask = if masked {
             if buf.len() < off + 4 {

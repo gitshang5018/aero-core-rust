@@ -4,7 +4,6 @@
 //! exact/suffix hash sets. IP items carry address ranges.
 use crate::config::BoxErr;
 use std::collections::HashSet;
-use std::io::Read;
 use std::net::IpAddr;
 
 #[derive(Debug, Default, Clone)]
@@ -59,11 +58,22 @@ impl RuleSet {
         }
         let mut decoder = flate2::read::ZlibDecoder::new(&data[4..]);
         let mut raw = Vec::new();
+        // Cap decompressed size: a small remote .srs must not expand
+        // unboundedly (zip bomb). 256 MiB is far above real rule-sets.
+        use std::io::Read as _;
         decoder
+            .by_ref()
+            .take(256 * 1024 * 1024 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| format!("zlib decompress: {e}"))?;
+        if raw.len() > 256 * 1024 * 1024 {
+            return Err("rule-set decompressed size too large".into());
+        }
         let mut r = Reader { buf: &raw, pos: 0 };
         let count = r.uvarint()?;
+        if count > (raw.len() - r.pos) as u64 {
+            return Err("rule-set rule count exceeds input size".into());
+        }
         let mut rules = Vec::new();
         for i in 0..count {
             rules.push(
@@ -80,7 +90,9 @@ impl RuleSet {
 
 fn rule_matches(rule: &HeadlessRule, ctx: &MatchCtx) -> bool {
     let matched = if let Some((is_and, subs)) = &rule.logical {
-        if *is_and {
+        if subs.is_empty() {
+            false
+        } else if *is_and {
             subs.iter().all(|r| rule_matches(r, ctx))
         } else {
             subs.iter().any(|r| rule_matches(r, ctx))
@@ -225,39 +237,49 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], BoxErr> {
-        if self.pos + n > self.buf.len() {
+        let end = self.pos.checked_add(n).ok_or("unexpected eof")?;
+        if end > self.buf.len() {
             return Err("unexpected eof".into());
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
         Ok(s)
+    }
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
     }
     fn uvarint(&mut self) -> Result<u64, BoxErr> {
         let mut value: u64 = 0;
-        let mut shift = 0;
-        loop {
+        for i in 0..10 {
             let b = self.byte()?;
-            value |= ((b & 0x7f) as u64) << shift;
+            if i == 9 && b > 1 {
+                // 10th byte may only carry bit 63, no continuation.
+                return Err("uvarint overflow".into());
+            }
+            value |= ((b & 0x7f) as u64) << (i * 7);
             if b & 0x80 == 0 {
                 return Ok(value);
             }
-            shift += 7;
-            if shift >= 64 {
-                return Err("uvarint overflow".into());
-            }
         }
+        Err("uvarint overflow".into())
     }
     fn string_list(&mut self) -> Result<Vec<String>, BoxErr> {
         let n = self.uvarint()?;
+        if n > self.remaining() as u64 {
+            return Err("string list count exceeds input size".into());
+        }
         let mut out = Vec::new();
         for _ in 0..n {
-            let len = self.uvarint()? as usize;
+            let len = usize::try_from(self.uvarint()?).map_err(|_| "string too long")?;
             out.push(String::from_utf8_lossy(self.bytes(len)?).into_owned());
         }
         Ok(out)
     }
     fn u16_list(&mut self) -> Result<Vec<u16>, BoxErr> {
         let n = self.uvarint()?;
+        if n > (self.remaining() / 2) as u64 {
+            return Err("u16 list count exceeds input size".into());
+        }
         let mut out = Vec::new();
         for _ in 0..n {
             let b = self.bytes(2)?;
@@ -267,6 +289,9 @@ impl<'a> Reader<'a> {
     }
     fn u64_list(&mut self) -> Result<Vec<u64>, BoxErr> {
         let n = self.uvarint()?;
+        if n > (self.remaining() / 8) as u64 {
+            return Err("u64 list count exceeds input size".into());
+        }
         let mut out = Vec::new();
         for _ in 0..n {
             let b = self.bytes(8)?;
@@ -275,7 +300,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
     fn byte_list(&mut self) -> Result<Vec<u8>, BoxErr> {
-        let n = self.uvarint()? as usize;
+        let n = usize::try_from(self.uvarint()?).map_err(|_| "byte list too long")?;
         Ok(self.bytes(n)?.to_vec())
     }
 }
@@ -294,6 +319,9 @@ fn read_rule(r: &mut Reader, depth: usize) -> Result<HeadlessRule, BoxErr> {
                 other => return Err(format!("unknown logical mode {other}").into()),
             };
             let n = r.uvarint()?;
+            if n > r.remaining() as u64 {
+                return Err("logical rule count exceeds input size".into());
+            }
             let mut subs = Vec::new();
             for _ in 0..n {
                 subs.push(read_rule(r, depth + 1)?);
@@ -315,6 +343,9 @@ fn read_ip_set(r: &mut Reader) -> Result<Vec<(IpAddr, IpAddr)>, BoxErr> {
         return Err(format!("unsupported ip set version {version}").into());
     }
     let len = u64::from_be_bytes(r.bytes(8)?.try_into().unwrap());
+    if len > (r.remaining() / 2) as u64 {
+        return Err("ip set count exceeds input size".into());
+    }
     let mut out = Vec::new();
     for _ in 0..len {
         let from = read_ip_addr(r)?;
@@ -325,7 +356,7 @@ fn read_ip_set(r: &mut Reader) -> Result<Vec<(IpAddr, IpAddr)>, BoxErr> {
 }
 
 fn read_ip_addr(r: &mut Reader) -> Result<IpAddr, BoxErr> {
-    let len = r.uvarint()? as usize;
+    let len = usize::try_from(r.uvarint()?).map_err(|_| "bad ip addr length")?;
     match len {
         4 => {
             let b = r.bytes(4)?;
@@ -605,5 +636,34 @@ mod tests {
     #[test]
     fn bad_magic() {
         assert!(RuleSet::parse(b"nope").is_err());
+    }
+
+    #[test]
+    fn malformed_inputs_rejected_not_panic() {
+        // uvarint with 10th byte carrying more than bit 63
+        let mut r = Reader { buf: &[0xff; 10], pos: 0 };
+        assert!(r.uvarint().is_err());
+        // byte_list length near usize::MAX must not overflow pos+n
+        let mut buf = vec![0xff; 9];
+        buf.push(0x01);
+        let mut r = Reader { buf: &buf, pos: 0 };
+        assert!(r.byte_list().is_err());
+        // rule count larger than the input can hold
+        assert!(RuleSet::parse(&build_srs(&[0], 200)).is_err());
+        // empty logical AND rule matches nothing
+        let rule = HeadlessRule {
+            logical: Some((true, Vec::new())),
+            ..Default::default()
+        };
+        let ctx = MatchCtx {
+            domain: Some("example.com"),
+            ip: None,
+            source_ip: None,
+            source_port: None,
+            port: None,
+            network: None,
+            query_type: None,
+        };
+        assert!(!rule_matches(&rule, &ctx));
     }
 }

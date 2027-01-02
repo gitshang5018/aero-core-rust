@@ -22,16 +22,16 @@ pub fn boxed<S: AsyncReadWrite + 'static>(s: S) -> BoxStream {
 }
 
 /// SOCKS5-style address: ATYP + addr + port(BE). Used by trojan/ss/socks.
-pub fn encode_addr(host: &str, port: u16) -> Vec<u8> {
+pub fn encode_addr(host: &str, port: u16) -> Result<Vec<u8>, BoxErr> {
     encode_addr_typed(host, port, false)
 }
 
 /// VLESS/VMess address types differ: 1=IPv4, 2=domain, 3=IPv6.
-pub fn encode_addr_vless(host: &str, port: u16) -> Vec<u8> {
+pub fn encode_addr_vless(host: &str, port: u16) -> Result<Vec<u8>, BoxErr> {
     encode_addr_typed(host, port, true)
 }
 
-fn encode_addr_typed(host: &str, port: u16, vless: bool) -> Vec<u8> {
+fn encode_addr_typed(host: &str, port: u16, vless: bool) -> Result<Vec<u8>, BoxErr> {
     let mut out = Vec::with_capacity(host.len() + 4);
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => {
@@ -43,13 +43,16 @@ fn encode_addr_typed(host: &str, port: u16, vless: bool) -> Vec<u8> {
             out.extend_from_slice(&ip.octets());
         }
         Err(_) => {
+            if host.len() > 255 {
+                return Err(format!("domain too long for address encoding: {} bytes", host.len()).into());
+            }
             out.push(if vless { 0x02 } else { 0x03 });
             out.push(host.len() as u8);
             out.extend_from_slice(host.as_bytes());
         }
     }
     out.extend_from_slice(&port.to_be_bytes());
-    out
+    Ok(out)
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -129,8 +132,9 @@ mod tests {
 
     #[test]
     fn addr_encoding() {
-        assert_eq!(encode_addr("1.2.3.4", 443), vec![1, 1, 2, 3, 4, 0x01, 0xbb]);
-        let d = encode_addr("example.com", 80);
+        assert_eq!(encode_addr("1.2.3.4", 443).unwrap(), vec![1, 1, 2, 3, 4, 0x01, 0xbb]);
+        let d = encode_addr("example.com", 80).unwrap();
+        assert!(encode_addr(&"a".repeat(256), 80).is_err());
         assert_eq!(d[0], 3);
         assert_eq!(d[1], 11);
         assert_eq!(&d[d.len() - 2..], &[0, 80]);

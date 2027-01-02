@@ -183,10 +183,15 @@ impl Router {
                             .get("format")
                             .and_then(|v| v.as_str())
                             .unwrap_or_else(|| default_format(&path));
-                        let set = if format == "source" {
-                            load_source_rule_set(&path)?
-                        } else {
-                            RuleSet::load(&path)?
+                        let set = match format {
+                            "source" => load_source_rule_set(&path)?,
+                            "binary" => RuleSet::load(&path)?,
+                            other => {
+                                return Err(format!(
+                                    "rule-set {tag} unknown format {other}"
+                                )
+                                .into())
+                            }
                         };
                         eprintln!(
                             "[aero-core] rule-set {tag} loaded: {} rule(s)",
@@ -196,10 +201,19 @@ impl Router {
                     }
                     "inline" | "" => {
                         let mut set = RuleSet::default();
-                        if let Some(rules) = def.get("rules").and_then(|v| v.as_array()) {
-                            for r in rules {
-                                set.rules.push(headless_from_json(r));
+                        match def.get("rules") {
+                            Some(serde_json::Value::Array(rules)) => {
+                                for r in rules {
+                                    set.rules.push(headless_from_json(r));
+                                }
                             }
+                            Some(_) => {
+                                return Err(format!(
+                                    "rule-set {tag}: inline \"rules\" must be an array"
+                                )
+                                .into())
+                            }
+                            None => {}
                         }
                         rule_sets.insert(tag.clone(), RuleSetHandle::new(set));
                     }
@@ -450,7 +464,9 @@ impl Router {
     pub fn matches(&self, rule: &RouteRule, dst: &Destination) -> bool {
         let matched = if rule.kind.as_deref() == Some("logical") || !rule.rules.is_empty() {
             let is_and = rule.mode.as_deref() != Some("or");
-            if is_and {
+            if rule.rules.is_empty() {
+                false
+            } else if is_and {
                 rule.rules.iter().all(|r| self.matches(r, dst))
             } else {
                 rule.rules.iter().any(|r| self.matches(r, dst))
@@ -766,13 +782,13 @@ pub fn headless_from_json(v: &serde_json::Value) -> HeadlessRule {
         Some(serde_json::Value::Array(a)) => a
             .iter()
             .filter_map(|x| match x {
-                serde_json::Value::Number(n) => n.as_u64().map(|n| n as u16),
+                serde_json::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
                 serde_json::Value::String(s) => crate::dns::qtype_from_name(s),
                 _ => None,
             })
             .collect(),
         Some(serde_json::Value::Number(n)) => {
-            n.as_u64().map(|n| vec![n as u16]).unwrap_or_default()
+            n.as_u64().and_then(|n| u16::try_from(n).ok()).map(|n| vec![n]).unwrap_or_default()
         }
         Some(serde_json::Value::String(s)) => {
             crate::dns::qtype_from_name(s).into_iter().collect()
@@ -795,7 +811,7 @@ pub fn headless_from_json(v: &serde_json::Value) -> HeadlessRule {
     if let Some(ports) = v.get("port").and_then(|x| x.as_array()) {
         rule.port = ports
             .iter()
-            .filter_map(|x| x.as_u64().map(|n| n as u16))
+            .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
             .collect();
     }
     rule.port_range = json_string_list(v.get("port_range"));

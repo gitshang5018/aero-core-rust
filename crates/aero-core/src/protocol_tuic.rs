@@ -428,6 +428,7 @@ struct FragBuf {
     total: u8,
     parts: Vec<Option<Vec<u8>>>,
     received: usize,
+    bytes: usize,
     host: String,
     port: u16,
     created: Instant,
@@ -470,6 +471,7 @@ impl TuicConn {
                     total: msg.fragment_total,
                     parts: vec![None; msg.fragment_total as usize],
                     received: 0,
+                    bytes: 0,
                     host: String::new(),
                     port: 0,
                     created: Instant::now(),
@@ -481,9 +483,13 @@ impl TuicConn {
                 entry.host = msg.host.clone();
                 entry.port = msg.port;
             }
-            let slot = &mut entry.parts[msg.fragment_id as usize];
-            if slot.is_none() {
-                *slot = Some(msg.data);
+            if entry.parts[msg.fragment_id as usize].is_none() {
+                if entry.bytes + msg.data.len() > 65535 {
+                    frags.remove(&(msg.session_id, msg.packet_id));
+                    return;
+                }
+                entry.bytes += msg.data.len();
+                entry.parts[msg.fragment_id as usize] = Some(msg.data);
                 entry.received += 1;
             }
             if entry.received == entry.total as usize {

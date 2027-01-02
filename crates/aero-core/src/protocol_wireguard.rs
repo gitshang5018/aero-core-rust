@@ -335,6 +335,15 @@ fn ip_checksum(data: &[u8]) -> u16 {
 }
 
 pub fn build_udp_packet(src: IpAddr, src_port: u16, dst: SocketAddr, data: &[u8]) -> Vec<u8> {
+    // IP/UDP length fields are u16 (v4 total includes the IP header);
+    // oversize payloads return empty, which callers treat as drop.
+    let max = match src {
+        IpAddr::V4(_) => 65535 - 20 - 8,
+        IpAddr::V6(_) => 65535 - 8,
+    };
+    if data.len() > max {
+        return Vec::new();
+    }
     match (src, dst.ip()) {
         (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) => {
             let total = 20 + 8 + data.len();
@@ -1510,6 +1519,14 @@ mod tests {
         assert_eq!(dst_port, 53);
         assert_eq!(payload, b"dnsquery");
         assert!(src.to_string().contains("2606"));
+        // Oversize payloads are dropped, not length-truncated.
+        assert!(build_udp_packet(
+            "172.16.0.2".parse().unwrap(),
+            12345,
+            "8.8.8.8:53".parse().unwrap(),
+            &vec![0u8; 65508],
+        )
+        .is_empty());
     }
 
     #[test]

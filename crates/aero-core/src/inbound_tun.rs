@@ -30,12 +30,12 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context as TaskCtx, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskCtx, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[derive(Clone, Debug)]
 pub struct TunConfig {
@@ -229,6 +229,11 @@ fn build_ip_packet(src: IpAddr, dst: IpAddr, protocol: u8, payload: &[u8]) -> Ve
 }
 
 fn build_udp_packet(src: SocketAddr, dst: SocketAddr, data: &[u8]) -> Vec<u8> {
+    // UDP length is u16; oversize payloads cannot be represented
+    // (callers already treat an empty packet as "drop").
+    if data.len() > 65535 - 8 {
+        return Vec::new();
+    }
     let mut udp = Vec::with_capacity(8 + data.len());
     udp.extend_from_slice(&src.port().to_be_bytes());
     udp.extend_from_slice(&dst.port().to_be_bytes());
@@ -345,7 +350,6 @@ impl smoltcp::phy::TxToken for TxToken<'_> {
 // ---------------------------------------------------------------------------
 
 enum Cmd {
-    TcpData { id: u64, bytes: Vec<u8> },
     TcpCloseWrite { id: u64 },
     TcpAbort { id: u64 },
     Inject(Vec<u8>),
@@ -355,6 +359,13 @@ enum Cmd {
 struct FlowStream {
     id: u64,
     cmd: mpsc::UnboundedSender<Cmd>,
+    /// Bounded per-flow write channel: poll_write backpressures the
+    /// relay when the stack cannot drain into the smoltcp socket,
+    /// instead of queueing unboundedly / silently dropping bytes
+    /// past an inbox cap (which corrupted the TCP stream).
+    data_tx: mpsc::Sender<Vec<u8>>,
+    write_waker: Arc<Mutex<Option<Waker>>>,
+    wake: Arc<Notify>,
     rx: mpsc::Receiver<Vec<u8>>,
     read_buf: VecDeque<u8>,
     write_closed: bool,
@@ -379,12 +390,35 @@ impl AsyncRead for FlowStream {
     }
 }
 impl AsyncWrite for FlowStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut TaskCtx<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if self.write_closed {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "tun flow closed")));
         }
-        let _ = self.cmd.send(Cmd::TcpData { id: self.id, bytes: buf.to_vec() });
-        Poll::Ready(Ok(buf.len()))
+        // try_send + waker registration (tokio mpsc has no
+        // poll_reserve). Register then retry once so a drain racing
+        // the registration cannot lose the wakeup: if the retry
+        // still finds the channel full, the next drain that frees a
+        // slot will see the stored waker.
+        for attempt in 0..2 {
+            match self.data_tx.try_send(buf.to_vec()) {
+                Ok(()) => {
+                    self.wake.notify_one();
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    if attempt == 0 {
+                        *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tun flow closed",
+                    )));
+                }
+            }
+        }
+        Poll::Pending
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
@@ -406,6 +440,8 @@ impl Drop for FlowStream {
 struct TcpFlow {
     handle: SocketHandle,
     to_relay: Option<mpsc::Sender<Vec<u8>>>,
+    data_rx: mpsc::Receiver<Vec<u8>>,
+    write_waker: Arc<Mutex<Option<Waker>>>,
     inbox: VecDeque<u8>,
     close_write: bool,
     last_active: Instant,
@@ -480,9 +516,31 @@ async fn run_stack(
     let mut udp_flows: HashMap<(SocketAddr, SocketAddr), UdpFlow> = HashMap::new();
     let mut next_id: u64 = 1;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+    let wake = Arc::new(Notify::new());
     let mut recv_buf = vec![0u8; cfg.mtu as usize + 64];
 
     loop {
+        // Drain relay writes into flow inboxes, capped per flow; the
+        // bounded per-flow channel backpressures the relay beyond
+        // this, so no bytes are ever silently dropped.
+        for flow in tcp_flows.values_mut() {
+            let mut freed = false;
+            while flow.inbox.len() < 4 * 1024 * 1024 {
+                match flow.data_rx.try_recv() {
+                    Ok(bytes) => {
+                        flow.inbox.extend(bytes);
+                        flow.last_active = Instant::now();
+                        freed = true;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if freed {
+                if let Some(w) = flow.write_waker.lock().unwrap().take() {
+                    w.wake();
+                }
+            }
+        }
         // Service stack: relay data into sockets, poll, drain tx.
         let ids: Vec<u64> = tcp_flows.keys().copied().collect();
         for id in &ids {
@@ -572,23 +630,16 @@ async fn run_stack(
             result = device.recv(&mut recv_buf) => {
                 match result {
                     Ok(n) => {
-                        let packet = recv_buf[..n].to_vec();
+                        let packet = recv_buf[..n.min(recv_buf.len())].to_vec();
                         handle_packet(packet, &mut virt, &mut sockets, &mut tcp_flows,
                             &mut tcp_by_tuple, &mut udp_flows, &mut next_id,
-                            &cmd_tx, &tag, &ctx).await;
+                            &cmd_tx, &wake, &tag, &ctx).await;
                     }
                     Err(e) => return Err(format!("tun inbound {tag}: device read: {e}").into()),
                 }
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(Cmd::TcpData { id, bytes }) => {
-                        if let Some(flow) = tcp_flows.get_mut(&id) {
-                            if flow.inbox.len() < 4 * 1024 * 1024 {
-                                flow.inbox.extend(bytes);
-                            }
-                        }
-                    }
                     Some(Cmd::TcpCloseWrite { id }) => {
                         if let Some(flow) = tcp_flows.get_mut(&id) {
                             flow.close_write = true;
@@ -608,6 +659,7 @@ async fn run_stack(
                     None => return Ok(()),
                 }
             }
+            _ = wake.notified() => {}
             _ = tokio::time::sleep(poll_delay) => {}
         }
     }
@@ -623,6 +675,7 @@ async fn handle_packet(
     udp_flows: &mut HashMap<(SocketAddr, SocketAddr), UdpFlow>,
     next_id: &mut u64,
     cmd_tx: &mpsc::UnboundedSender<Cmd>,
+    wake: &Arc<Notify>,
     tag: &str,
     ctx: &Arc<Context>,
 ) {
@@ -655,11 +708,15 @@ async fn handle_packet(
                 let id = *next_id;
                 *next_id += 1;
                 let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(32);
+                let write_waker = Arc::new(Mutex::new(None));
                 tcp_flows.insert(
                     id,
                     TcpFlow {
                         handle,
                         to_relay: Some(tx),
+                        data_rx,
+                        write_waker: write_waker.clone(),
                         inbox: VecDeque::new(),
                         close_write: false,
                         last_active: Instant::now(),
@@ -669,6 +726,9 @@ async fn handle_packet(
                 let stream = FlowStream {
                     id,
                     cmd: cmd_tx.clone(),
+                    data_tx,
+                    write_waker,
+                    wake: wake.clone(),
                     rx,
                     read_buf: VecDeque::new(),
                     write_closed: false,
@@ -980,5 +1040,49 @@ mod tests {
         assert_eq!(rip.dst, src.ip());
         assert_eq!(rip.payload[0], 0);
         assert_eq!(checksum(rip.payload), 0);
+    }
+
+    #[test]
+    fn flow_stream_write_backpressures_when_full() {
+        use std::task::{Context as StdCtx, Wake, Waker};
+        struct Noop;
+        impl Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(2);
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>(1);
+        let mut stream = FlowStream {
+            id: 1,
+            cmd: cmd_tx,
+            data_tx,
+            write_waker: Arc::new(Mutex::new(None)),
+            wake: Arc::new(Notify::new()),
+            rx,
+            read_buf: VecDeque::new(),
+            write_closed: false,
+        };
+        let waker = Waker::from(Arc::new(Noop));
+        let mut cx = StdCtx::from_waker(&waker);
+        for _ in 0..2 {
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut cx, b"x"),
+                Poll::Ready(Ok(1))
+            ));
+        }
+        // Channel full: Pending, not silent drop / unbounded queue.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"x"),
+            Poll::Pending
+        ));
+        assert!(data_rx.try_recv().is_ok());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"x"),
+            Poll::Ready(Ok(1))
+        ));
+        // Oversize UDP payload cannot be represented: dropped empty.
+        let src: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let dst: SocketAddr = "172.19.0.2:12345".parse().unwrap();
+        assert!(build_udp_packet(src, dst, &vec![0u8; 65528]).is_empty());
     }
 }

@@ -901,7 +901,7 @@ impl AnyTlsClient {
     ) -> Result<BoxStream, BoxErr> {
         let mut stream = session.open_stream().await?;
         stream.pool = Some(self.pool.clone());
-        let addr = crate::stream::encode_addr(host, port);
+        let addr = crate::stream::encode_addr(host, port)?;
         stream
             .write_all(&addr)
             .await
@@ -970,7 +970,7 @@ impl UotUdpSession {
         if !self.request_written.swap(true, Ordering::Relaxed) {
             // Request: is_connect=false || destination (SOCKS form).
             packet.push(0);
-            packet.extend_from_slice(&crate::stream::encode_addr(host, port));
+            packet.extend_from_slice(&crate::stream::encode_addr(host, port)?);
         }
         packet.extend_from_slice(&encode_uot_addr(host, port)?);
         packet.extend_from_slice(&(data.len() as u16).to_be_bytes());

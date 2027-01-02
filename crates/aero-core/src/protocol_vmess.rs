@@ -174,7 +174,7 @@ pub async fn handshake(
     inner.push(0);
     inner.push(1);
     inner.extend_from_slice(&port.to_be_bytes());
-    let addr = encode_addr_vless(host, port);
+    let addr = encode_addr_vless(host, port)?;
     inner.extend_from_slice(&addr[..addr.len() - 2]);
     let mut fnv: u32 = 0x811c9dc5;
     for b in &inner {

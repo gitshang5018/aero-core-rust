@@ -69,7 +69,7 @@ fn vless_header(o: &Outbound, host: &str, port: u16) -> Result<Vec<u8>, BoxErr> 
     }
     req.push(1); // command TCP
     // vless wants port before address, address types 1/2/3
-    let addr = encode_addr_vless(host, port);
+    let addr = encode_addr_vless(host, port)?;
     req.extend_from_slice(&port.to_be_bytes());
     req.extend_from_slice(&addr[..addr.len() - 2]);
     Ok(req)
@@ -199,7 +199,7 @@ fn trojan_header(o: &Outbound, host: &str, port: u16) -> Result<Vec<u8>, BoxErr>
     }
     req.extend_from_slice(b"\r\n");
     req.push(1); // CONNECT
-    req.extend_from_slice(&encode_addr(host, port));
+    req.extend_from_slice(&encode_addr(host, port)?);
     req.extend_from_slice(b"\r\n");
     Ok(req)
 }
@@ -248,7 +248,7 @@ async fn socks(
         return Err("socks outbound: no acceptable auth method".into());
     }
     let mut req = vec![0x05, 0x01, 0x00];
-    req.extend_from_slice(&encode_addr(host, port));
+    req.extend_from_slice(&encode_addr(host, port)?);
     stream.write_all(&req).await?;
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
@@ -646,7 +646,7 @@ async fn shadowsocks(
 ) -> Result<BoxStream, BoxErr> {
     let method = extra_str(o, "method").ok_or("shadowsocks outbound missing method")?;
     let password = extra_str(o, "password").ok_or("shadowsocks outbound missing password")?;
-    let addr = encode_addr(host, port);
+    let addr = encode_addr(host, port)?;
     match ss_kind(method)? {
         SsKind::Aead2022 { key_len, aes256 } => {
             let _ = aes256;

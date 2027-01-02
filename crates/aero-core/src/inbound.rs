@@ -277,6 +277,12 @@ async fn udp_associate(
         tokio::select! {
             r = relay.recv_from(&mut buf) => {
                 let (n, from) = r?;
+                // Only the TCP control connection's client may use
+                // this association; otherwise any sender could
+                // hijack the reply destination.
+                if from.ip() != peer.ip() {
+                    continue;
+                }
                 client_addr = Some(from);
                 if n < 4 || buf[2] != 0 {
                     if crate::protocol_hy2::debug_enabled() {
@@ -492,6 +498,9 @@ async fn handle_http(
             return Err("http proxy: connection closed before headers".into());
         }
         buf.extend_from_slice(&chunk[..n]);
+    }
+    if !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        return Err("http proxy: headers too large or incomplete".into());
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let mut parts = text.split_whitespace();

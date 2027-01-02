@@ -461,6 +461,12 @@ impl ChunkedStream {
         match self.state {
             ChunkState::Size => {
                 let Some(pos) = self.find_crlf() else {
+                    if self.raw.len() > 8192 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "chunk size line too large",
+                        ));
+                    }
                     return Ok(false);
                 };
                 if pos == 0 {
@@ -516,7 +522,15 @@ impl ChunkedStream {
                         self.state = ChunkState::Done;
                         Ok(true)
                     }
-                    None => Ok(false),
+                    None => {
+                        if self.raw.len() > 8192 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "chunk trailer too large",
+                            ));
+                        }
+                        Ok(false)
+                    }
                 }
             }
             ChunkState::Done => Ok(false),
@@ -754,6 +768,23 @@ async fn stream_post_h1(
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        // Validate before treating the body as a
+                        // chunked tunnel: an error page must surface
+                        // as an error, not as proxy data.
+                        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                        let status = head.split_whitespace().nth(1).unwrap_or("");
+                        let chunked = head
+                            .to_ascii_lowercase()
+                            .contains("transfer-encoding: chunked");
+                        if status != "200" || !chunked {
+                            let _ = dl_tx
+                                .send(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("xhttp stream HTTP {status} chunked={chunked}"),
+                                )))
+                                .await;
+                            return;
+                        }
                         break buf[pos + 4..].to_vec();
                     }
                     if buf.len() > 65536 {

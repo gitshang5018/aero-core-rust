@@ -659,7 +659,10 @@ fn parse_server_hello(data: &[u8]) -> Result<ServerHello, BoxErr> {
     if data.len() >= off + 2 {
         let ext_len = u16::from_be_bytes([data[off], data[off + 1]]) as usize;
         off += 2;
-        let end = (off + ext_len).min(data.len());
+        if off + ext_len > data.len() {
+            return Err("tls: server_hello extensions truncated".into());
+        }
+        let end = off + ext_len;
         while off + 4 <= end {
             let ty = u16::from_be_bytes([data[off], data[off + 1]]);
             let l = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
@@ -767,16 +770,22 @@ fn decompress_certificate(data: &[u8]) -> Result<Vec<u8>, BoxErr> {
     }
     let alg = u16::from_be_bytes([data[4], data[5]]);
     let want = ((data[6] as usize) << 16) | ((data[7] as usize) << 8) | data[8] as usize;
+    // Server-controlled length: cap before allocating / expanding.
+    if want > 1024 * 1024 {
+        return Err("tls: compressed certificate too large".into());
+    }
     let compressed = &data[9..];
     let mut plain = Vec::with_capacity(want);
     match alg {
         1 => {
-            flate2::read::ZlibDecoder::new(compressed)
+            std::io::Read::by_ref(&mut flate2::read::ZlibDecoder::new(compressed))
+                .take(want as u64 + 1)
                 .read_to_end(&mut plain)
                 .map_err(|e| format!("tls: zlib cert decompress: {e}"))?;
         }
         2 => {
-            brotli::Decompressor::new(compressed, 4096)
+            std::io::Read::by_ref(&mut brotli::Decompressor::new(compressed, 4096))
+                .take(want as u64 + 1)
                 .read_to_end(&mut plain)
                 .map_err(|e| format!("tls: brotli cert decompress: {e}"))?;
         }
@@ -1260,6 +1269,9 @@ pub async fn connect(
         let mut header = [0u8; 5];
         stream.read_exact(&mut header).await?;
         let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if len > 18432 {
+            return Err("tls record too large in handshake flight".into());
+        }
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).await?;
         if header[0] == 20 {
@@ -1273,6 +1285,9 @@ pub async fn connect(
             continue;
         }
         hs_buf.extend_from_slice(&plain);
+        if hs_buf.len() > 1024 * 1024 {
+            return Err("tls handshake flight too large".into());
+        }
         loop {
             if hs_buf.len() < 4 {
                 break;
@@ -1512,6 +1527,12 @@ impl AsyncRead for TlsStream {
             while self.pending.len() >= 5 {
                 let len =
                     u16::from_be_bytes([self.pending[3], self.pending[4]]) as usize;
+                if len > 18432 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tls record too large",
+                    )));
+                }
                 if self.pending.len() < 5 + len {
                     break;
                 }

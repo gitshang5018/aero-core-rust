@@ -27,7 +27,9 @@ async fn handle(mut stream: TcpStream, ctx: &Context) -> Result<(), BoxErr> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head_end, content_length) = loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+            .await
+            .map_err(|_| "clash api read timeout")??;
         if n == 0 {
             return Ok(());
         }
@@ -201,6 +203,9 @@ pub async fn delay_test(
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| format!("bad test url {url}"))?;
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported test url scheme {scheme}").into());
+    }
     let authority = rest.split('/').next().unwrap_or("");
     let path = &rest[authority.len()..];
     let path = if path.is_empty() { "/" } else { path };
