@@ -647,6 +647,7 @@ impl Outbounds {
             Some(c) => Ok(c.clone()),
             None => {
                 let mut cfg = tsubasa_node_config(o)?;
+                cfg.inner_offset = slot as u32;
                 if cfg.server.parse::<IpAddr>().is_err() {
                     let ips = self.resolve_ips(&cfg.server).await;
                     let ip = ips.iter().find(|i| i.is_ipv4()).or_else(|| ips.first()).ok_or_else(|| {
@@ -857,6 +858,7 @@ pub fn tsubasa_node_config(o: &Outbound) -> Result<aero_tsubasa::NodeConfig, Box
         sni: s("sni"),
         hello: s("hello"),
         ip: s("ip"),
+        inner_offset: 0,
         also,
         ports,
         via: s("via"),

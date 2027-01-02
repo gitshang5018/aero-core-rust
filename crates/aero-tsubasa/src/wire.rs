@@ -1,6 +1,6 @@
 //! Wire formats of PROTOCOL.md sections 3 (handshake), 4 (data packets)
 //! and 5 (frames and fields), restricted to what this client speaks:
-//! protocol version 2, capability bit 21 only (so no post-quantum
+//! protocol version 2, no capabilities (so no post-quantum
 //! exchange, no stream layer, no short headers, no repairs-among-packets),
 //! one path (path 0), application data as DATA/FRAG frames carrying IP
 //! packets, and FEC generations decoded on receipt.
@@ -79,11 +79,13 @@ pub fn build_handshake_init(psk: &[u8; 32], timestamp: u64) -> HandshakeInit {
                 value: vec![PROTOCOL_VERSION, PROTOCOL_VERSION],
             },
             Field {
-                // capabilities: bit 21 only (report `came` on
-                // probes, 5.3) so the sender does not shrink its
-                // packets to 1220 bytes for a peer without it (5.4).
+                // capabilities: none. Bit 21 (report `came`) was
+                // tried in v0.12.2 and the real line timed out:
+                // without it the sender shrinks packets to 1220
+                // bytes (5.4), which survives the lossy path;
+                // larger datagrams apparently do not.
                 kind: 2,
-                value: vec![0, 0, 0x20, 0, 0, 0, 0, 0],
+                value: vec![0, 0, 0, 0, 0, 0, 0, 0],
             },
         ],
         &mut fields,
@@ -729,7 +731,7 @@ mod tests {
         assert_eq!(fields[0].kind, 1);
         assert_eq!(fields[0].value, vec![2, 2]);
         assert_eq!(fields[1].kind, 2);
-        assert_eq!(fields[1].value, vec![0, 0, 0x20, 0, 0, 0, 0, 0]); // bit 21
+        assert_eq!(fields[1].value, vec![0; 8]); // no capabilities
     }
 
     #[test]

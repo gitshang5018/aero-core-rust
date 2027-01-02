@@ -34,6 +34,11 @@ pub struct NodeConfig {
     pub sni: String,
     pub hello: String,
     pub ip: String,
+    /// Pool slot: offset added to the derived inner address so
+    /// parallel sessions declare distinct inner IPs (the server
+    /// routes replies by inner address; sharing one blackholes
+    /// all but the last session).
+    pub inner_offset: u32,
     pub also: Vec<String>,
     pub ports: Vec<u16>,
     pub via: String,
@@ -129,7 +134,7 @@ pub fn validate(cfg: &NodeConfig) -> Result<Validated, Error> {
                 .into(),
         );
     }
-    let (inner, prefix_len, gateway) = parse_inner(&cfg.ip, &cfg.password, &cfg.server)?;
+    let (inner, prefix_len, gateway) = parse_inner(&cfg.ip, &cfg.password, &cfg.server, cfg.inner_offset)?;
     Ok(Validated {
         server: cfg.server.trim().to_string(),
         server_port: cfg.server_port,
@@ -146,7 +151,7 @@ pub fn validate(cfg: &NodeConfig) -> Result<Validated, Error> {
 /// (derived from password+server, so reconnects keep the same inner
 /// address and different nodes rarely collide); with host bits set,
 /// use the address as given. The gateway is network+1.
-fn parse_inner(ip: &str, password: &str, server: &str) -> Result<(Ipv4Addr, u8, Ipv4Addr), Error> {
+fn parse_inner(ip: &str, password: &str, server: &str, inner_offset: u32) -> Result<(Ipv4Addr, u8, Ipv4Addr), Error> {
     let ip = ip.trim();
     if ip.is_empty() {
         return Err(
@@ -199,6 +204,13 @@ fn parse_inner(ip: &str, password: &str, server: &str) -> Result<(Ipv4Addr, u8, 
         let span = (hi - lo + 1) as u64;
         let pick = u64::from_be_bytes(digest[..8].try_into().unwrap()) % span;
         lo + pick as u32
+    };
+    let inner_u = if inner_offset == 0 {
+        inner_u
+    } else {
+        inner_u.checked_add(inner_offset).filter(|u| {
+            *u > network + 1 && *u < broadcast
+        }).ok_or_else(|| format!("tsubasa outbound: ip {ip:?} has no room for inner_offset {inner_offset}"))?
     };
     let gateway_u = if network + 1 != inner_u {
         network + 1
@@ -1060,9 +1072,9 @@ impl Task {
         let report_due = match &self.session {
             Some(s) => {
                 s.recv_since_report
-                    && (s.probe_since_report
-                        || now.duration_since(s.last_report_sent)
-                            >= s.report_interval.unwrap_or(Duration::from_millis(250)))
+                    && s.report_interval.map_or(false, |iv| {
+                        now.duration_since(s.last_report_sent) >= iv
+                    })
             }
             None => false,
         };
@@ -1071,7 +1083,7 @@ impl Task {
                 let s = self.session.as_mut().unwrap();
                 s.last_report_sent = now;
                 s.recv_since_report = false;
-                let came = if s.probe_since_report { Some(s.came) } else { None };
+                let came: Option<[u64; 2]> = None; // bit 21 not announced
                 s.probe_since_report = false;
                 wire::report_field_came(
                     0,
@@ -1386,15 +1398,6 @@ impl Task {
                 wire::declaration(field_tag::ADDRESSES, 1, &addresses),
                 false,
             ),
-            (
-                // We measure the path too: reports every 250ms.
-                wire::declaration(
-                    field_tag::REPORTS_WANTED,
-                    1,
-                    &250_000u32.to_be_bytes(),
-                ),
-                false,
-            ),
             (wire::declaration(field_tag::SIZES, 1, &sizes), false),
             (wire::declaration(field_tag::REPAIRS, 1, &repairs), false),
         ]
@@ -1463,7 +1466,7 @@ impl Task {
         if decoded.ask_report {
             let report = {
                 let s = self.session.as_mut().unwrap();
-                let came = if s.probe_since_report { Some(s.came) } else { None };
+                let came: Option<[u64; 2]> = None; // bit 21 not announced
                 s.probe_since_report = false;
                 wire::report_field_came(
                     0,
@@ -2334,6 +2337,7 @@ mod tests {
             transport: "udp".into(),
             obfs: "tls".into(),
             ip: "10.9.0.0/24".into(),
+            inner_offset: 0,
             ..Default::default()
         }
     }
@@ -2348,6 +2352,10 @@ mod tests {
         assert_eq!(&v.inner.octets()[..3], &[10, 9, 0]);
         // Deterministic across calls.
         assert_eq!(validate(&node()).unwrap().inner, v.inner);
+        // Pool slots get distinct inner addresses.
+        let mut slot = node();
+        slot.inner_offset = 3;
+        assert_eq!(u32::from(validate(&slot).unwrap().inner), u32::from(v.inner) + 3);
         // Explicit host address is used as given.
         let mut n = node();
         n.ip = "10.9.0.5/24".into();
